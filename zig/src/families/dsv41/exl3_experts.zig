@@ -201,6 +201,10 @@ pub const PfPlan = struct {
 /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
 pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ?PfPlan {
     const masks = ex.k2_masks orelse return null;
+    // exl3_pf.hip instantiates only integer widths 2..6. Route other
+    // mixes to the grouped MMA/rows kernels which decode half bits directly.
+    const fixed: u32 = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+    if ((masks[0] | masks[1]) & ~fixed != 0) return null;
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -610,6 +614,10 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     const sz = Scratch.sizes(2048, 7, 5120, 1152, 385);
     try std.testing.expect(sz[12] >= 12 * plan.args.maxjobs and sz[13] == 8 * 1025 and sz[11] == 4 * 14336);
     try std.testing.expect(sz[3] >= 4 * 2048 * 7 * 5120);
+    // Mia 1214: the fixed-bit prompt kernels do not implement half-bit experts.
+    ex.k2_masks = .{ 1 << 5 | 1 << 8, 1 << 5 | 1 << 10 };
+    try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
+    ex.k2_masks = .{ 1 << 6 | 1 << 8, 1 << 6 | 1 << 10 };
     // a 2D node's halves stay on exl3_experts2d
     ex.width = 640;
     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);

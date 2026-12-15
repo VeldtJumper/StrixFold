@@ -491,7 +491,7 @@ pub const Chunk = struct {
             }
             for (ls) |ol| {
                 const l = ol orelse continue;
-                if (l.dense != 0) continue; // (hipBLAS reads it as it is)
+                if (l.dense != 0) continue; // GEMV and hipBLAS read dense weights directly
                 max_xk = @max(max_xk, l.k);
                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
             }
@@ -644,12 +644,24 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
     var off: usize = 0;
+    var count: usize = 0;
     for (ls, 0..) |l, i| {
-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        if (l.dense != 0) {
+            const out: dense.Output = switch (types[i]) {
+                .bf16 => .bf16,
+                .f32 => .f32,
+                .f16 => return error.UnsupportedDType,
+            };
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m, out);
+            continue;
+        }
+        calls[count] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        count += 1;
         off += m * l.k;
     }
-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
+    if (count == 0) return;
+    try exl3_linear.rotMany(e.lin, e.s, calls[0..count], m, true);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..count], m, ch.gz, true, true);
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
@@ -800,8 +812,9 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.dense != 0) {
-        // a dense projection (fp32 out: wo_b, the shared expert's down): hipBLAS for every prompt chunk
-        if (out_type != .fp32) return error.UnsupportedDType;
+        // Mixed FP16 weights and bf16 inputs cannot use the all-bf16 hipBLAS path.
+        if (l.fp16 or out_type == .bf16)
+            return dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, x, ldx, out, os, m, if (out_type == .bf16) .bf16 else .f32);
         return dense.gemm(e.blas, l, x, ldx, out, os, m, false);
     }
     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
@@ -1236,7 +1249,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         } else try mm(e, ch, sh.w2, b.h, iw, b.y, .fp32, d);
         return dense.edit(dk, e.s, ed, b.y, d, out, d, d, n, true);
     }
-    if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
+    if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, .add_f32);
     try dense.gemm(e.blas, sh.w2, b.h, iw, out, d, n, true);
 }
 
@@ -1600,17 +1613,30 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     }
 }
 
-/// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
+/// Column half `half`: contiguous dense rows, or EXL3 strips and svh (N a multiple of 256) with the whole
 /// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
-    const s = exl3_linear.strides(l);
     const hn = l.n / 2;
     var p = l;
+    if (l.dense != 0) {
+        p.dense += half * hn * l.k * 2;
+        p.n = hn;
+        return p;
+    }
+    const s = exl3_linear.strides(l);
     p.words = l.words + half * (hn / 128) * @as(u64, @intCast(s[1])) * 4;
     p.svh = l.svh + half * hn * 2;
     p.n = hn;
     p.plan_n = if (l.plan_n != 0) l.plan_n else l.n;
     return p;
+}
+
+test "dense Engram halves select contiguous output rows" {
+    const l: weights.Linear = .{ .k = 512, .n = 1024, .dense = 0x10000, .k2 = 0, .words = 0, .suh = 0, .svh = 0 };
+    try std.testing.expectEqual(l.dense, colHalf(l, 0).dense);
+    const right = colHalf(l, 1);
+    try std.testing.expectEqual(l.n / 2, right.n);
+    try std.testing.expectEqual(l.dense + right.n * l.k * 2, right.dense);
 }
 
 /// A profile's clock after the stream drains (prompt Engram split).

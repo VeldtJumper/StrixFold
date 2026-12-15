@@ -63,7 +63,7 @@ pub const params = struct {
     // exl3_experts.zig (a/b: gate and up, or down twice)
     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
     // dense.zig (p-par, dense.hip)
-    pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
+    pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, flags: i32 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
@@ -427,7 +427,7 @@ test "a 99.81 MHz wall clock is 10.019 ns a tick in 32.32" {
 
 /// The launches the packing tests saw, in order (a fake runtime accepts each one after launch.before records it).
 const seen = struct {
-    const Launch = struct { handle: usize, count: usize, offsets: [32]u16, sizes: [32]u16 };
+    const Launch = struct { handle: usize, count: usize, offsets: [32]u16, sizes: [32]u16, last: ?u64 };
     var launches: [16]Launch = undefined;
     var n: usize = 0;
 };
@@ -437,6 +437,7 @@ fn record(f: gpu.Function, _: gpu.Config, args: *const gpu.Args) gpu.Error!void 
     seen.n += 1;
     l.handle = @intFromPtr(f.handle);
     l.count = args.count;
+    l.last = args.integer(args.count -| 1);
     @memcpy(l.offsets[0..args.count], args.offsets[0..args.count]);
     @memcpy(l.sizes[0..args.count], args.sizes[0..args.count]);
 }
@@ -477,6 +478,50 @@ fn dropValue(r: anytype) !void {
 fn fake(next: *usize) gpu.Function {
     next.* += 0x10;
     return .{ .d = &fake_driver, .handle = @ptrFromInt(next.*) };
+}
+
+test "dense decode group bypasses EXL3 counters and stores index keys in bf16" {
+    const prompt = @import("prompt.zig");
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = record;
+    fake_driver.api.hipModuleLaunchKernel = accept;
+    var n: usize = 0x1000;
+    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n) };
+    var e: prompt.Engine = undefined;
+    e.dk = &dk;
+    e.s = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
+    var ch: prompt.Chunk = undefined;
+    ch.n_counters = 0;
+    ch.gxh = 0;
+    const l: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 512, .n = 128, .k2 = 0, .dense = 0x10000 };
+    try expectPacked(prompt.grouped(&e, &ch, 6, &.{l}, &.{0x1000}, &.{512}, &.{0x2000}, &.{128}, &.{.bf16}), .{.{ dk.gemv, params.DenseGemv }});
+    try std.testing.expectEqual(4, seen.launches[0].last.?);
+    ch.n = 129;
+    try expectPacked(prompt.mm(&e, &ch, l, 0x1000, 512, 0x2000, .bf16, 128), .{.{ dk.gemv, params.DenseGemv }});
+    try std.testing.expectEqual(4, seen.launches[0].last.?);
+    var half = l;
+    half.fp16 = true;
+    try expectPacked(prompt.grouped(&e, &ch, 6, &.{ half, half }, &.{ 0x1000, 0x1000 }, &.{ 512, 512 }, &.{ 0x2000, 0x3000 }, &.{ 128, 128 }, &.{ .bf16, .f32 }), .{ .{ dk.gemv, params.DenseGemv }, .{ dk.gemv, params.DenseGemv } });
+    try std.testing.expectEqual(6, seen.launches[0].last.?);
+    try std.testing.expectEqual(2, seen.launches[1].last.?);
+    try expectPacked(prompt.mm(&e, &ch, half, 0x1000, 512, 0x2000, .fp32, 128), .{.{ dk.gemv, params.DenseGemv }});
+    try std.testing.expectEqual(2, seen.launches[0].last.?);
+    try expectPacked(prompt.mm(&e, &ch, half, 0x1000, 512, 0x2000, .bf16, 128), .{.{ dk.gemv, params.DenseGemv }});
+    try std.testing.expectEqual(6, seen.launches[0].last.?);
+
+    // A compressor alongside EXL3 attention projections: only the latter need rotation and counters.
+    var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
+    const gl = fake(&n);
+    lg.glinear[6][exl3_linear.codebook_mul1] = .{ gl, gl };
+    e.lin = &lg;
+    const q: weights.Linear = .{ .words = 0x4000, .suh = 0x5000, .svh = 0x6000, .k = 5120, .n = 1536, .k2 = 6 };
+    ch.gxh = 0x7000;
+    ch.gz = 0x8000;
+    ch.n_counters = 1;
+    ch.counters[0] = .{ .words = q.words, .ptr = 0x9000 };
+    half.k = q.k;
+    try expectPacked(prompt.grouped(&e, &ch, 6, &.{ half, q }, &.{ 0x1000, 0x1000 }, &.{ 5120, 5120 }, &.{ 0x2000, 0x3000 }, &.{ 128, 1536 }, &.{ .f32, .bf16 }), .{ .{ dk.gemv, params.DenseGemv }, .{ lg.rot_many, params.Exl3RotMany }, .{ gl, params.Exl3GLinear } });
 }
 
 test "every launcher packs exactly the parameter list its kernel is bound with" {
@@ -537,7 +582,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
-    try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
+    try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, .add_f32), .{.{ dk.gemv, p.DenseGemv }});
     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
@@ -657,6 +702,13 @@ test "coverage names each missing specialization the weights reach, once" {
     var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
     var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };
     try coverage(&w, &pf, &lg, &xk);
+    try std.testing.expect(!dense_mod.required(&layers[0]));
+    inline for (.{ "comp_wkv", "comp_wgate", "idx_wk", "engram_wkv" }) |field| {
+        @field(layers[0], field) = .{ .words = 0, .suh = 0, .svh = 0, .k = 512, .n = 128, .k2 = 0, .dense = 0x10000 };
+        try std.testing.expect(dense_mod.required(&layers[0]));
+        try coverage(&w, &pf, &lg, &xk);
+        @field(layers[0], field) = null;
+    }
     // a K2 the kit lacks on two linears: four misses (glinear and unpack each), two specializations named
     layers[0].wq_b = lin(6);
     layers[0].wkv = lin(6);

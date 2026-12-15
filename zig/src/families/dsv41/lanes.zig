@@ -1103,7 +1103,8 @@ pub const Lanes = struct {
         }
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
+        const stride = if (keyed and s.reuse.hook != null and spans.items.len == 0) self.tailStride() else model.chunk_rows;
+        const last_end = tail_step.end(@min(replay, len - 1), stride);
         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
@@ -1203,7 +1204,7 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        const n = if (self.tailStride() < model.chunk_rows) tail_step.rows(f.start, f.len, f.last_end) else @min(model.chunk_rows, f.len - f.start);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -1483,12 +1484,19 @@ pub const Lanes = struct {
         return true;
     }
 
+    const tail_step = @import("tail_step.zig");
+    fn tailStride(self: *const Lanes) usize {
+        if (self.disk != null or model.chunk_rows != 2048) return model.chunk_rows;
+        const opt = std.mem.span(std.c.getenv("LOCAL_SF_TAIL") orelse return model.chunk_rows);
+        return tail_step.parse(opt);
+    }
+
     /// Why a kept state does not restore for `len` tokens (null: live, not stale, at a chunk end before the replay).
     fn refusal(self: *const Lanes, sn: *const Snap, len: usize) ?Refusal {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
         if (sn.stale) return .stale;
         if (sn.at == 0 or sn.at >= len) return .short;
-        if (sn.at % model.chunk_rows != 0) return .off_chunk;
+        if (sn.at % self.tailStride() != 0) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
         return null;
     }
@@ -1630,7 +1638,7 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        if (at == 0 or at % self.tailStride() != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);

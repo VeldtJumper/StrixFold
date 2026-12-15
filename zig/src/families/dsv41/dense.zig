@@ -1,8 +1,6 @@
-//! Dense bf16 projections (weights.Linear.dense: a fine-tuned pack's attn.wo_b and shared expert's w2 in
-//! layers 10-36, bf16 [N, K] by the rank's input rows): a decode / verify window's rows through dense.hip's GEMV (each
-//! row's arithmetic independent of the window: the EXL3 decode paths' row invariance), a prompt chunk's through
-//! hipBLAS GemmEx (bf16 in, fp32 compute and out), and the shared expert's activation (dense.hip's swiglu, the
-//! reference Expert.forward's clamps and silu in fp32, then bf16).
+//! Dense [N, K] projections with bf16 inputs and fp32 accumulation. Decode and verify use row-invariant
+//! GEMV. Prompt chunks use the same kernel for native FP16 weights (compressor, index key and Engram),
+//! and hipBLAS GemmEx for bf16 wo_b and shared w2. The shared activation rounds to bf16 before w2.
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
@@ -11,12 +9,37 @@ const blas = @import("blas.zig");
 /// dense.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
 pub const Kernels = struct { gemv: gpu.Function, swiglu: gpu.Function, edit: ?gpu.Function = null }; // edit: newer kits
 
+pub fn required(lay: *const weights.Layer) bool {
+    for ([_]?weights.Linear{ lay.comp_wkv, lay.comp_wgate, lay.idx_wk, lay.engram_wkv }) |opt| {
+        if (opt) |l| if (l.dense != 0) return true;
+    }
+    return lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0);
+}
+
 /// The output columns a GEMV block owns (dense.hip: 8 waves of 4).
 pub const block_cols = 32;
 
-/// y [rows, l.n] fp32 (rows ldy floats apart) = x [rows, l.k] bf16 (rows ldx elements apart) . l^T, or y + that when
-/// `accumulate` (one fp32 add a value).
-pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
+/// The final i32's bit 0 retains the old accumulation ABI; bit 2 selects bf16 output.
+pub const Output = enum(i32) {
+    f32 = 0,
+    add_f32 = 1,
+    bf16 = 4,
+
+    fn flags(out: Output, fp16: bool) i32 {
+        return @backingInt(out) | (if (fp16) @as(i32, 2) else 0);
+    }
+};
+
+test "dense GEMV flags preserve legacy accumulation and independently select FP16 weights" {
+    try std.testing.expectEqual(0, Output.f32.flags(false));
+    try std.testing.expectEqual(1, Output.add_f32.flags(false));
+    try std.testing.expectEqual(2, Output.f32.flags(true));
+    try std.testing.expectEqual(3, Output.add_f32.flags(true));
+    try std.testing.expectEqual(6, Output.bf16.flags(true));
+}
+
+/// y [rows, l.n] = x [rows, l.k] bf16 . l^T. Both strides count elements of their own dtype.
+pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, out: Output) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
     if (l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
@@ -29,7 +52,7 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
     a.add(@as(i32, @intCast(rows)));
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
-    a.add(@as(i32, @intFromBool(accumulate)));
+    a.add(out.flags(l.fp16));
     try gpu.launch.launch(k.gemv, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols) }, .block = .{ .x = 256 } }, s, &a);
 }
 
@@ -37,6 +60,7 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
 pub fn gemm(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
+    if (l.fp16) return error.UnsupportedDType;
     if (comptime gpu.backend == .hip) {
         try b.gemmBf16(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate);
     } else return error.NotPortedYet;
