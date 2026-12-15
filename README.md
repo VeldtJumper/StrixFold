@@ -1,4 +1,12 @@
-# StrixFold
+# StrixFold — cglab 3.07 bpw deployment snapshot
+
+This branch publishes the [deployed source](https://github.com/VeldtJumper/StrixFold/commit/bbc7e0b3fffbb2d6ce0f33409f2105aa4af7050c) for DeepSeek-V4.1-Flash-1214 on two Strix Halo hosts. It applies [KevLusive’s 1214 patch](https://github.com/KevLusive/StrixFold-1214/tree/e0bf05df6819d411962e481ca627a324caee242a) to [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold/tree/12e6aaabd75a0ccd13b770e33d5d5968bd0db3c1) and adds file manifests for the cglab 3.07 bpw checkpoint and original weights. No weights, compiled kits or host configuration are included.
+
+> **Build the HIP kit from this source.** Do not pair these binaries with a stock or older kit. The dense kernel uses different flags, and the loader may accept an incompatible kit. Check that the kit manifest’s `dense.hip` SHA-256 matches `zig/kernels/hip/dsv41/dense.hip` before starting.
+
+The upstream README follows. Its default checkpoint instructions are not a cglab installation guide.
+
+## StrixFold
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
