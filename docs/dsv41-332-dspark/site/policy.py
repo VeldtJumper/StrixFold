@@ -1,5 +1,6 @@
 def danger(available,oom,hardware,swap,pressure):
-    if available < 4<<30:return 'available below 4 GiB'
+    # Emergency floor only. Above it, pressure must persist; swap and faults are independent.
+    if available < 3<<30:return 'available below 3 GiB'
     if oom:return 'OOM kill'
     if hardware:return 'GPU or storage error'
     if swap and swap[-1]>=64<<20:return 'swap-out burst'

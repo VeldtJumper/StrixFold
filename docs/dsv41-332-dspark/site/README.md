@@ -57,11 +57,20 @@ swap; identify contents by digest, not directory name. Preserve rollback control
 outside auto-pruned locations. No weights, binaries, site credentials, request logs, activation
 markers, private addresses or machine-specific verification receipts are distributed here.
 
-## Known issue in the historical transaction script
+## Guard follow-up
 
-In the exception handler of `trial()` in `roll.py.in`, `cf` is undefined. If the old deployment
-is still selected, that branch can raise `NameError` rather than checking whether the original
-pair was left untouched. This does not affect the separate `recover` entry point or the inference
-engine. The archival copy intentionally preserves it. Before reusing the rollout logic, replace
-`sha(cf)` there with `sha(C/'strixfold.conf')` and exercise both a busy, unchanged pair and a
-failure after a swap. Do not assume that a successful rollback after a swap tested both cases.
+The original snapshot is preserved at `148d5cec851b59152a4915267c0089296531f662`.
+Only the runtime guard, trial safety checks, tests and notes changed in this follow-up;
+the serving profile and engine did not. The launcher still plans for a 4 GiB reserve.
+The **emergency** check in `policy.py` and the independent trial check in `roll.py.in`
+now reject less than 3 GiB of `MemAvailable` on either node. Between 3 and 4 GiB,
+low availability alone does not trip the guard. The existing pressure trigger requires
+six consecutive samples of memory PSI `full avg10` at or above 5%, sampled about every
+half second. A lower reading resets that count. Swap, OOM, device, storage and telemetry
+checks remain independent of pressure. Preserve the old guard and pin the new policy digest
+in each private preparation plan before the next trial.
+
+The trial exception handler now checks the original config via `C/'strixfold.conf'`
+rather than an undefined `cf`. If the controller refuses a busy switch and the original
+pair is still selected and healthy, it can disarm the trial without stopping that pair.
+Failures after switching still take the separate paired restoration path.

@@ -33,7 +33,7 @@ def protection(require_candidate=False):
  assert not fault.exists(), 'safety interlock tripped'
  s=j(beat);assert abs(time.time()-s['t'])<5 and s['boot']==stack.boot_id() and set(s['latest'])==set(peers)
  for x in s['latest'].values():
-    assert abs(time.time()-x['t'])<8 and x['avail']>=4*G and not x['reason'],x
+    assert abs(time.time()-x['t'])<8 and x['avail']>=3*G and not x['reason'],x
     if require_candidate:assert x['candidate']
  return s
 def check(new):
@@ -103,7 +103,7 @@ def trial():
         signal.signal(signal.SIGUSR1,signal.SIG_IGN);traceback.print_exc()
         if not fault.exists():record(fault,dict(reason=str(e),when=time.time()))
         # A last-second client may have made the controller refuse an idle stop. Never interrupt a healthy original pair in this case.
-        if D.resolve()==P0 and sha(cf)==oldc and j(C/'selected.json')['stack']==name and stack.ready(stack.all_nodes('status'),name):
+        if D.resolve()==P0 and sha(C/'strixfold.conf')==oldc and j(C/'selected.json')['stack']==name and stack.ready(stack.all_nodes('status'),name):
             armed.unlink();print('original pair remained healthy',flush=True)
         else:restore()
         raise

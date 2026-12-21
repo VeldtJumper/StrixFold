@@ -78,7 +78,11 @@ binary hashes can vary; qualify and seal your own build instead of reusing old r
 
 ## Limits and observations
 
-* Rank 0 reached 5.08 GiB available, only about 1.08 GiB above the rollback threshold. The first
+* This follow-up changes the [runtime emergency floor](site/README.md#guard-follow-up) to
+  3 GiB without changing the 4 GiB launch reserve or the independent pressure and fault checks.
+  These are separate limits. This is not evidence that the entire context window fits under load.
+* In the original short trial rank 0 reached 5.08 GiB available, about 1.08 GiB above the then
+  4 GiB rollback threshold. The first
   startup triggered recovery for sustained swapping. Startup hints to release clean model file
   pages were added before retrying. The retry still wrote about 5.58 MiB to swap on rank 0.
   These hints are not a memory guarantee, and the full prompt cache was not stress-tested.
