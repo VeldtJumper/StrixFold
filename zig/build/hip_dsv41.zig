@@ -307,6 +307,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const hip_gpu_host = gpuModule(b, host, .Debug, o);
     const hip_lanes_host = lanesModule(b, host, .Debug);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
+    b.step("ds-family-test", "Run the DSV41 HIP family host tests").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
     // the layer gate's own tests (its fixture reads, checks and dump around the replay cut; no GPU work)
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"),
@@ -413,6 +414,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const bin = std.Build.InstallDir{ .custom = "native-hip/bin" };
     const install_server = b.addInstallArtifact(server, .{ .dest_dir = .{ .override = bin } });
     const install_rank1 = b.addInstallArtifact(rank1, .{ .dest_dir = .{ .override = bin } });
+    const host_binaries = b.step("ds-host-bins", "Host executables only; reuse verified production kernel kit");
+    host_binaries.dependOn(&install_server.step);
+    host_binaries.dependOn(&install_rank1.step);
     native.dependOn(&install_server.step);
     native.dependOn(&install_rank1.step);
     // the layer gate on HIP (tf-dsv41-layer: fixtures, --dump / --anchor / --replay-gather for w-ref's layer grading)

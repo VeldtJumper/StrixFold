@@ -1,0 +1,52 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+assert sha(B/'inputs_manifest.json')==oldm and sha(C/'strixfold.conf')==oldc and D.resolve()==P0 and not B.is_symlink() and not N.is_symlink()
+meta=j(X/'tails.json');plan=meta['plans'][r];pfx=j(X/'prefix.json');man=j(B/'inputs_manifest.json');old=man['rank_caches'][r];orig=B/f'rank{r}/rank-cache'/old['build']['report']['file'];assert pfx['rank']==plan['rank']==r and old['sha256']==pfx['base'] and statof(orig)==tuple(pfx['original'])
+assert pfx['index']==plan['prefix_index'] and pfx['data_bytes']==plan['prefix'];assert plan['old_count']==old['byte_check']['report']['compared'] and old['byte_check']['report']['ok']
+base=N/f'rank{r}/rank-cache';tmp=base/'weights.incomplete';assert tmp.stat().st_nlink==1 and not tmp.is_symlink() and tmp.stat().st_size==plan['prefix'] and len(list(base.iterdir()))==1
+idx=(X/f'index{r}.bin').read_bytes();assert len(idx)==plan['index_len']and sigh(idx)==plan['index']
+entries=json.loads(idx);assert len(entries)==plan['old_count']+plan['count'] and plan['count']==3602
+assert sigh(json.dumps(entries[:plan['old_count']]).encode())==pfx['index']
+cursor=0
+for i,row in enumerate(entries):
+ key,dtype,shape,pos,n=row;assert pos==cursor and n>0 and key.startswith('mtp.')==(i>=plan['old_count']);cursor+=n
+assert cursor==plan['data'] and cursor==plan['prefix']+plan['bytes']
+name=f"rank{r}of2-{plan['index'][:20]}.bin";foot=struct.pack('<Q8s',cursor,b'TFDSRK01');payload=X/f'rows{r}.bin';assert payload.stat().st_size==plan['bytes']
+checkmem();mtph=hashlib.sha256()
+with tmp.open('ab',buffering=0)as w,payload.open('rb')as f:
+ while b:=f.read(4<<20):
+  mtph.update(b);assert w.write(b)==len(b)
+  if f.tell()%(128<<20)==0:os.fdatasync(w.fileno());checkmem()
+ assert mtph.hexdigest()==plan['tail'];assert w.write(idx)==len(idx)and w.write(foot)==16;os.fsync(w.fileno())
+assert tmp.stat().st_size==plan['total'];prehash=hashlib.sha256();total=hashlib.sha256();extra=hashlib.sha256()
+with tmp.open('rb',buffering=0)as f:
+ os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_SEQUENTIAL)
+ for length,part in [(plan['prefix'],prehash),(plan['bytes'],extra)]:
+  while length:
+   sz=min(8<<20,length);data=f.read(sz);assert len(data)==sz;part.update(data);total.update(data);length-=sz
+   os.posix_fadvise(f.fileno(),f.tell()-sz,sz,os.POSIX_FADV_DONTNEED)
+   if length%(256<<20)<8<<20:checkmem()
+   if length%(24*G)<8<<20:print('segment remaining GiB',round(length/G,2),flush=True)
+  assert part.hexdigest()==(pfx['prefix'] if part is prehash else plan['tail'])
+ assert f.read(len(idx))==idx and f.read(16)==foot and not f.read(1);total.update(idx);total.update(foot)
+assert statof(orig)==tuple(pfx['original']) and sha(C/'strixfold.conf')==oldc
+new=base/name;assert not new.exists();tmp.rename(new);os.chmod(new,0o400)
+record(X/'joined.json',dict(host=host,rank=r,name=name,sha256=total.hexdigest(),file_stat=statof(new),bytes=plan['total'],authenticated_old=old['sha256'],prefix_digest=prehash.hexdigest(),mtp_sha256=extra.hexdigest(),index_sha256=plan['index'],data_bytes=cursor,index_bytes=len(idx),entries=len(entries),manifest=sha(X/'tails.json'),readback=True));print('PASS full readback',host,name,total.hexdigest())

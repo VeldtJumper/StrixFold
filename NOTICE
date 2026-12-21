@@ -65,3 +65,11 @@ tools/dsv41-hip/assets/CREATOR_LICENSE.
 
 tools/m5-usb4/bos_usb4h2h.c is a Linux kernel module by the StrixFold contributors, Copyright 2026, licensed under
 the GNU General Public License version 2 (GPL-2.0), not Apache-2.0; the license text is in tools/m5-usb4/COPYING.
+
+----------------------------------------------------------------------------------------------------------------------
+VeldtJumper / Flash 1214 3.32 bpw deployment snapshot (2026-12-20)
+
+Changes from bbc7e0b3fffbb2d6ce0f33409f2105aa4af7050c: the DSV41 family has bounded prompt
+workspaces, smaller staging allocations and file-backed BF16 embedding reads for prefill, decode
+and DSpark. zig/build/hip_dsv41.zig adds isolated host targets. See docs/dsv41-332-dspark/
+for the source delta, site-only launch overlay, local tooling templates and restoration notes.

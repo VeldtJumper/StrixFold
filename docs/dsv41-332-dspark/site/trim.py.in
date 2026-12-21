@@ -1,0 +1,54 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+
+# Only clean, file-backed copies of this paired model; no change to memory/swap settings or prompt cache.
+def advise(bundle):
+    assert bundle in (B,N) and bundle.resolve()==bundle
+    tx=j(X/'transition.json');digest=sha(bundle/'inputs_manifest.json');assert digest in (tx['new_manifest'],oldm)
+    manifest=j(bundle/'inputs_manifest.json');me=manifest['rank_caches'][r];batch=[(f"rank{r}/rank-cache/"+me['build']['report']['file'],me['bytes'])]
+    batch.extend((z['path'],z['bytes'])for z in manifest['files'] if (z['path'].startswith('kit/rope-')and z['path'].endswith('.f32'))or(not r and z['path']=='tower/vision.safetensors'))
+    for name,size in batch:
+        p=bundle/name
+        assert p.resolve()==p and p.is_relative_to(bundle)and p.is_file()and p.stat().st_size==size
+        with p.open('rb')as f:os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+    return len(batch)
+
+def watchload():
+    steps=[0,12,54,86,102];i=0;previous=False;last=0
+    while True:
+        live=D.resolve()==P1
+        if live:
+            used=int(P('/sys/class/drm/card1/device/mem_info_gtt_used').read_text())/G
+            if used<1 and last>8:i=0
+            if not previous and used>103:i=len(steps)
+            if i<len(steps) and used>=steps[i] and used<110:
+                n=advise(B)
+                if not i:n+=advise(N)
+                print('DS435 clean model cache hint',host,i,n,round(used,3),file=sys.stderr,flush=True);i+=1
+            last=used
+        else:i=0;last=0
+        previous=live
+        time.sleep(.35 if i<len(steps) else 2)
+if __name__=='__main__':
+    import threading,runpy
+    assert sha(X/'sensor.py')=='@SENSOR_SHA256@'
+    threading.Thread(target=watchload,daemon=True).start()
+    runpy.run_path(str(X/'sensor.py'),run_name='__main__')

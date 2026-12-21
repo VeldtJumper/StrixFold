@@ -1,0 +1,152 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+
+import ctypes,uuid,fcntl
+cf=C/'strixfold.conf';seal=C/'strixfold-verification.sha256';ver=L/'verify_runtime.py';launch=L/'launch-strixfold';install=T/'install';controls=[cf,seal,ver,install/'verify_runtime.py'];allpaths=controls+[launch,install/'launch-strixfold',F/'profile.json']+[F/p.relative_to(H) for p in controls]
+orig=X/'standard';trial=X/'speculative';names=[p.relative_to(H)for p in allpaths];manifest=X/'transition.json'
+def regular(p):return p.is_file() and not p.is_symlink() and p.resolve()==p and p.stat().st_nlink==1
+def filemode(p):return stat.S_IMODE(p.stat().st_mode)
+def fsyncdir(path):
+ fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+ try:os.fsync(fd)
+ finally:os.close(fd)
+def exchange(a,b):
+ assert a.parent==b.parent and a.is_dir()and b.is_dir() and a.resolve()==a and b.resolve()==b
+ fn=ctypes.CDLL(None,use_errno=True).renameat2;fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];fn.restype=ctypes.c_int
+ if fn(-100,os.fsencode(a),-100,os.fsencode(b),2):raise OSError(ctypes.get_errno(),'directory exchange')
+ fsyncdir(a.parent)
+def atomic(p,data,mode):
+ t=p.with_name('.'+p.name+'.ds435-'+uuid.uuid4().hex);write(t,data,mode);os.replace(t,p);fsyncdir(p.parent)
+def quick(which):
+ for argv in [['python3','-BI',ver,'--quick'],['python3','-B',L/'llm_model.py','--node','check','flash332']]:
+  d=json.loads(run(*argv));assert d['verification']=='quick-pass' and d['host']==host and d['bundle_sha256']==which
+ return d['files']
+def meta(root):
+ result={}
+ for rel in names:
+  p=root/rel;assert regular(p),p;result[str(rel)]=[sha(p),filemode(p)]
+ return result
+def keep(root,p,data,mode=None):
+ dest=root/p.relative_to(H);dest.parent.mkdir(parents=True,exist_ok=True);write(dest,data,filemode(p) if mode is None else mode)
+def ensure_stopped():
+ d=json.loads(run('python3','-B',L/'llm_stack.py','--node','status'));v=d['units']['strixfold']
+ assert d['host']==host and v['ActiveState']in ('inactive','failed') and not int(v['MainPID']) and d['permit']['stack']=='off' and not d['engines'] and not d['api_listener_pids'], 'not stopped'
+def checkroot(expected):
+ t=j(manifest);assert meta(H)==t[expected] and D.resolve()==(P0 if expected=='old' else P1) and sha(B/'inputs_manifest.json')==t[expected+'_manifest']
+ assert sha(D/'DEPLOY.json')==t[expected+'_deploy'];n=quick(t[expected+'_manifest']);return dict(host=host,state=expected,checked=n,control=sha(cf),manifest=sha(B/'inputs_manifest.json'),deploy=str(D.resolve()))
+def backup():
+ assert D.is_symlink() and D.resolve()==P0 and sha(D/'DEPLOY.json')==oldd and sha(B/'inputs_manifest.json')==oldm and sha(cf)==oldc
+ assert not orig.exists() and not trial.exists() and not manifest.exists();quick(oldm)
+ assert sha(launch)==sha(install/'launch-strixfold')=='@OLD_LAUNCH_SHA256@'
+ assert sha(ver)==sha(install/'verify_runtime.py')=='6b18e536ae64d0aba490baeaad204bdfc02ea632a46f8d0730412d1323f37bc8'
+ before=meta(H);orig.mkdir()
+ for p in allpaths:keep(orig,p,p.read_bytes())
+ assert meta(orig)==meta(H)==before;record(X/'base.json',before)
+ return dict(host=host,backup=str(orig),controls=len(before),digest=sha(X/'base.json'))
+def trialcheck():
+ assert sha(N/'inputs_manifest.json')==sha(X/'inputs_manifest.json') and sha(P1/'DEPLOY.json')==sha(X/'DEPLOY.json')
+ assert sha(N/'site-verification.json')==(trial/seal.relative_to(H)).read_text().strip()
+ for record0 in j(N/'site-verification.json')['files']:
+  p=P(record0['path']);p=N/p.relative_to(B)if p.is_relative_to(B)else p;z=p.stat()
+  assert dict(inode=z.st_ino,mtime_ns=z.st_mtime_ns,bytes=z.st_size)==record0['stat'],p
+  if record0['always_hash']:assert sha(p)==record0['sha256'],p
+ assert j(N/'site-verification.json')['deploy_dir']==str(P1)
+ return True
+def prepare():
+ assert j(X/'base.json')==meta(orig)==meta(H) and D.resolve()==P0;quick(oldm)
+ assert not P1.exists() and not trial.exists() and not manifest.exists()
+ plan=j(X/'plan.json');assert plan['hostnames']==['@NODE0@','@NODE1@']and plan['old']==oldm
+ for name,digest in plan['pins'].items():assert sha(X/name)==digest,name
+ new=j(X/'inputs_manifest.json');deploy=j(X/'DEPLOY.json');newm=sha(X/'inputs_manifest.json');newd=sha(X/'DEPLOY.json');newc=sha(X/'candidate.conf')
+ assert deploy['input_manifest_sha256']==newm and deploy['parent_deploy_sha256']==oldd and new['parent_manifest_sha256']==oldm and new['drafts'] is True
+ assert new['files']==j(B/'inputs_manifest.json')['files']and new['engram_files']==j(B/'inputs_manifest.json')['engram_files']
+ joined=j(X/'joined.json');assert joined['host']==host and joined['readback'] and joined['sha256']==new['rank_caches'][r]['sha256']
+ rankdir=N/f'rank{r}/rank-cache';cache=rankdir/joined['name'];assert regular(cache)and tuple(joined['file_stat'])==statof(cache)and list(rankdir.iterdir())==[cache]
+ assert plan['joined'][r]==sha(X/'joined.json') and plan['verify_from']==sha(ver)
+ assert P0.resolve()==P0 and sha(P0/'DEPLOY.json')==oldd and not any(p.is_symlink() for p in P0.rglob('*'))
+ shutil.copytree(P0,P1)
+ for rel,name in [('native-hip/bin/tensorfold-native','tensorfold-native'),('native-hip/bin/tf-dsv41-lanes','tf-dsv41-lanes'),('tools/dsv41-hip/serve_lib.sh','serve_lib.sh'),('DEPLOY.json','DEPLOY.json')]:
+  p=P1/rel;assert regular(p);atomic(p,(X/name).read_bytes(),filemode(p))
+ write(N/'inputs_manifest.json',(X/'inputs_manifest.json').read_bytes());assert sha(N/'inputs_manifest.json')==newm and sha(P1/'DEPLOY.json')==newd
+ # Preserve the original sealed stat chain for unchanged ROCm and Engram assets. Fully verify everything staged.
+ old=j(B/'site-verification.json');assert sha(B/'site-verification.json')==seal.read_text().strip() and old['bundle_sha256']==oldm and old['host']==host
+ entries=[];seen=set();checked=0
+ def append(p,end,digest,n,always,prechecked=False):
+  nonlocal checked
+  assert str(end)not in seen and p.is_file() and p.stat().st_size==n and p.resolve()==p;seen.add(str(end));stamp=statof(p)
+  if not prechecked:assert sha(p)==digest,p
+  assert stamp==statof(p);checkmem();entries.append(dict(path=str(end),stat=dict(inode=stamp[0],bytes=n,mtime_ns=stamp[2]),sha256=digest,always_hash=always));checked+=n
+ for d in new['files']:
+  rel=d['path']
+  if rel.startswith(f'rank{1-r}/')or(r and rel.startswith('tower/')):continue
+  append(N/rel,B/rel,d['sha256'],d['bytes'],not rel.endswith('.bin'))
+ append(N/'inputs_manifest.json',B/'inputs_manifest.json',newm,(N/'inputs_manifest.json').stat().st_size,True)
+ append(cache,B/cache.relative_to(N),joined['sha256'],joined['bytes'],False,True)
+ for rel,digest in deploy['files'].items():
+  p=P1/rel;append(p,p,digest,p.stat().st_size,True)
+ append(P1/'DEPLOY.json',P1/'DEPLOY.json',newd,(P1/'DEPLOY.json').stat().st_size,True)
+ olddep=j(P0/'DEPLOY.json');assert deploy['runtime_files']==olddep['runtime_files']and deploy['runtime_root']==olddep['runtime_root']
+ rest={str(P(deploy['runtime_root'])/n):v['sha256']for n,v in deploy['runtime_files'].items()};rest.update({str(M/'ds1214-8108c1f4'/v['path']):v['sha256']for v in new['engram_files']})
+ for rec in old['files']:
+  if rec['path']in rest:
+   assert rec['sha256']==rest.pop(rec['path']);entries.append(rec)
+ assert not rest and len(entries)==len(old['files']) and len(entries)==len(set(o['path'] for o in entries))
+ report=dict(old,files=entries,verified_at=time.time(),bundle_sha256=newm,deploy_dir=str(P1),scope='TP2 prepared DSpark: authenticated identical decoder prefix, raw MTP byte comparison, full new cache readback; unchanged ROCm and Engram retained sealed',parent_receipt_sha256=sha(B/'site-verification.json'),raw_checkpoint='Original no-DSpark payload authenticated by previous full conversion, re-hashed here. MTP source shards and new rank contents verified separately.')
+ record(N/'site-verification.json',report);trial.mkdir();mapping={cf:(X/'candidate.conf').read_bytes(),seal:(sha(N/'site-verification.json')+'\n').encode(),ver:(X/'candidate_verify.py').read_bytes(),install/'verify_runtime.py':(X/'candidate_verify.py').read_bytes(),launch:(X/'launch-strixfold').read_bytes(),install/'launch-strixfold':(X/'launch-strixfold').read_bytes()}
+ md=j(F/'profile.json');md['bundle_sha256']=newm
+ for p,data in mapping.items():
+  keep(trial,p,data,0o600 if p==seal else None)
+  if p in controls:
+   rel=str(p.relative_to(H));md['files'][rel]['sha256']=sigh(data);keep(trial,F/rel,data)
+ keep(trial,F/'profile.json',(json.dumps(md,indent=2)+'\n').encode())
+ assert trialcheck();assert meta(H)==meta(orig);quick(oldm)
+ # Load both arguments and verified inputs under alternate paths. Never touch the serving GPU.
+ txt=(X/'candidate.conf').read_text().replace("BUNDLE='$HOME/"+str(B.relative_to(H))+"'","BUNDLE='$HOME/"+str(N.relative_to(H))+"'").replace("DEPLOY_DIR='$HOME/tfp/deploy/current'","DEPLOY_DIR='$HOME/"+str(P1.relative_to(H))+"'")
+ write(X/'check.conf',txt.encode());run('bash','-n',X/'launch-strixfold');run('bash','-n',P1/'tools/dsv41-hip/serve_lib.sh')
+ flags=run('bash','-c','set -euo pipefail; export TF_SERVE_CONF="$1"; source "$2"; RANK=$3; serve_load "$RANK"; serve_check; serve_env; serve_cmd; printf "%s:%s:%s:%s:%s:%s:%s:%s\\n" "$CONTEXT" "$POOL" "$MEMORY_LIMIT_GB" "$MEMORY_RESERVE_GIB" "$DRAFTS" "$MODALITIES" "$PROMPT_CACHE_GIB" "$STREAMS"; printf "%s\\n" "${SERVE_CMD[*]}"','check',X/'check.conf',P1/'tools/dsv41-hip/serve_lib.sh',r)
+ assert flags.startswith('1046528:1046528:120:4:1:text_image:1:1\n')and '--no-drafts'not in flags and str(N)in flags and str(P1)in flags and (not r or '--drafts 1' in flags),flags
+ record(manifest,dict(host=host,old=meta(orig),new=meta(trial),old_manifest=oldm,new_manifest=newm,old_deploy=oldd,new_deploy=newd))
+ return dict(host=host,state='staged',verified=len(entries),new_bytes=checked,profile=flags.splitlines()[0],manifest=newm,deploy=newd,transaction=sha(manifest))
+def swap(goal):
+ assert goal in ('old','new');t=j(manifest);assert t['host']==host and meta(orig)==t['old']and meta(trial)==t['new']
+ live=meta(H);assert all(v in [t['old'][k],t['new'][k]]for k,v in live.items()),'foreign control change'
+ assert D.is_symlink() and D.resolve() in (P0,P1) and sha(P0/'DEPLOY.json')==oldd and sha(P1/'DEPLOY.json')==t['new_deploy']
+ assert {sha(p/'inputs_manifest.json')for p in (B,N)}=={oldm,t['new_manifest']}
+ if goal=='new':assert live==t['old']and D.resolve()==P0 and sha(B/'inputs_manifest.json')==oldm and trialcheck()
+ ensure_stopped();source=orig if goal=='old' else trial
+ if sha(B/'inputs_manifest.json')!=t[goal+'_manifest']:exchange(B,N)
+ want=P0 if goal=='old'else P1
+ if D.resolve()!=want:
+  temp=D.parent/('.ds435-'+uuid.uuid4().hex);temp.symlink_to(want);os.replace(temp,D);fsyncdir(D.parent)
+ for rel in names:
+  if live[str(rel)]!=t[goal][str(rel)]:atomic(H/rel,(source/rel).read_bytes(),t[goal][str(rel)][1])
+ return checkroot(goal)
+def rehearse():
+ a=X/'rehearse-a';b=X/'rehearse-b';a.mkdir(exist_ok=True);b.mkdir(exist_ok=True)
+ assert not (a/'x').exists() and not (b/'x').exists();write(a/'x',b'prod');write(b/'x',b'test');exchange(a,b);assert (a/'x').read_bytes()==b'test';exchange(a,b);assert (a/'x').read_bytes()==b'prod';(a/'x').unlink();(b/'x').unlink();return dict(host=host,exchange='OK')
+mode=sys.argv[1]
+with (X/'mutation.lock').open('a') as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ if mode in ('old','new'):result=swap(mode)
+ elif mode in ('check-old','check-new'):result=checkroot(mode[6:])
+ elif mode=='precheck':result=dict(host=host,stage=trialcheck(),active=checkroot('old'))
+ else:result={'rehearse':rehearse,'backup':backup,'prepare':prepare}[mode]()
+ print(json.dumps(result))

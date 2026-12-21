@@ -1,0 +1,15 @@
+[Unit]
+Description=DSpark TP2 RAM and swap guard; trigger verified rollback
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -BIu @RUN_ROOT@/guard.py
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=12s
+MemoryMax=160M
+MemorySwapMax=0
+UMask=0077
+[Install]
+WantedBy=default.target

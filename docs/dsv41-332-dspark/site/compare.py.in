@@ -1,0 +1,41 @@
+import base64,hashlib,json,sys,struct,zlib,time,urllib.request as ur,urllib.error as err
+from pathlib import Path as P
+folder=P(__file__).resolve().parent
+phase=sys.argv[1];assert phase in ('baseline','candidate','retained','restored')
+def request(path,data=None,timeout=60):
+    req=ur.Request('http://@LOOPBACK_ENDPOINT@'+path,headers={'Content-Type':'application/json'},data=None if data is None else json.dumps(data).encode())
+    try:
+        with ur.urlopen(req,timeout=timeout) as resp:return json.load(resp)
+    except err.HTTPError as e:raise RuntimeError((e.code,e.read(300))) from None
+
+def ready():
+    state=request('/health',timeout=6)
+    assert state['model']=='deepseek-v4.1-flash' and state['status']=='ok' and not state['warming'] and state['context_length']==1046510,state
+    return state
+
+def picture():
+    def chunk(kind,body):return struct.pack('!I',len(body))+kind+body+struct.pack('!I',zlib.crc32(kind+body))
+    n=448;pixels=(b'\0'+bytes([8,45,245])*n)*n
+    img=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!2I5B',n,n,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b'')
+    return [{'type':'text','text':'Name the solid color shown in the image. Choose red, blue or yellow. Say just the single color word.'},{'type':'image_url','image_url':{'url':'data:image/png;base64,'+base64.b64encode(img).decode()}}]
+
+def complete(text,n,draft,tag):
+    if (folder/'fault').exists() and phase=='candidate':raise RuntimeError('guard activated')
+    obj=dict(model='deepseek-v4.1-flash',messages=[{'role':'user','content':text}],max_tokens=n,temperature=0,draft=draft,stream=False,thinking=False)
+    x=request('/v1/chat/completions',obj,100);y={k:x.get(k)for k in ('id','usage','tensorfold','speculative')};y.update(tag=tag,requested=draft,content=x['choices'][0]['message']['content']);assert y['content'] and len(y['content'])<8000 and x['usage']['completion_tokens']>0
+    t=x['tensorfold'];s=x['speculative'];assert t['drafts']==(draft and phase in ('candidate','retained')),y
+    assert (s['drafted']==0 and s['accepted']==0)or t['drafts'];print(json.dumps({'phase':phase,'case':tag,'tps':round(t['tokens_per_second'],2),'sha':t['token_sha'],'proposed':s['drafted'],'accepted':s['accepted'],'count':x['usage']['completion_tokens'],'usage':x['usage'].get('prompt_tokens_details'),'preview':y['content'][:32]}),flush=True)
+    return y
+
+assert phase=='retained' and (folder/'accepted').exists() and not (folder/'fault').exists()
+code='Write only a Python function called group_by_extension(paths) that groups file paths by lowercase extension; return a dict of lists, include paths without extensions under the empty string. Use pathlib. Then show three assertions.'
+prose='Explain the difference between an operating system thread and a coroutine. Include two concrete examples and explain when to use each. Use short paragraphs.'
+results=[]
+for i,(kind,text,order) in enumerate([('code',code,[False,True]),('prose',prose,[True,False]),('code',code,[True,False]),('prose',prose,[False,True])]):
+    for draft in order:
+        h=ready();av=int(next(s.split()[1]for s in P('/proc/meminfo').read_text().splitlines()if s.startswith('MemAvailable:')))
+        if h['live']['connections']or h['live']['waiting']or av<4.2*(1<<20)or(folder/'fault').exists():raise SystemExit('stop: service busy or RAM guard margin')
+        out=complete(text,125,draft,kind);out['pair']=i;results.append(out)
+        with (folder/'timings.jsonl').open('a')as f:f.write(json.dumps(out)+'\n')
+        time.sleep(.2)
+print('all paired tests complete',flush=True)

@@ -1,0 +1,84 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+
+import selectors,signal
+assert host=='@NODE0@'
+armed=X/'armed';ongoing=X/'accepted';alarm=X/'fault';ready=P(os.environ['XDG_RUNTIME_DIR'])/'ds435.guard.json';boot=P('/proc/sys/kernel/random/boot_id').read_text().strip();hosts=['@NODE0@','@NODE1@'];procs={};sel=selectors.DefaultSelector();seen={};received={};low={};nextbeat=0;lastshot=0;since=time.monotonic();logged=0
+
+def trigger(why):
+    if not armed.exists():return
+    if not alarm.exists():record(alarm,dict(reason=why,when=time.time(),latest=seen,low=low))
+    print('DS435 protection:',why,flush=True)
+    # Wake the transaction if it is still in its bounded trial. The fail-safe serializes on the same controller lock.
+    sp.run(['systemctl','--user','kill','--kill-whom=main','-s','USR1','ds435-try.service'],timeout=5,capture_output=True)
+    sp.run(['systemctl','--user','start','--no-block','ds435-fallback.service'],timeout=6,check=True)
+
+def spawn(i):
+    cmd=['/usr/bin/python3','-BIu',str(X/'trim.py')]
+    if i:cmd=['ssh','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=5','-o','ServerAliveInterval=3','-o','ServerAliveCountMax=2','@SSH_USER@@@NODE1@',*cmd]
+    p=sp.Popen(cmd,stdout=sp.PIPE,stdin=sp.DEVNULL,bufsize=0);procs[i]=p;sel.register(p.stdout,selectors.EVENT_READ,i)
+
+def finish():
+    for p in procs.values():
+        if p.poll()is None:p.terminate()
+    for p in procs.values():
+        try:p.wait(timeout=2)
+        except sp.TimeoutExpired:p.kill()
+
+try:
+    if armed.exists() and (alarm.exists() or not ongoing.exists() and j(armed)['boot']!=boot):
+        trigger('interrupted rollout');sys.exit(0)
+    for i in range(2):spawn(i)
+    buffers=[b'',b''];reason=None
+    while True:
+        now=time.monotonic();trial=armed.exists() and not ongoing.exists()
+        for key,_ in sel.select(0.6):
+            i=key.data;part=os.read(key.fileobj.fileno(),32768)
+            if not part:raise RuntimeError('lost monitor on '+hosts[i])
+            buffers[i]+=part
+            while b'\n'in buffers[i]:
+                line,buffers[i]=buffers[i].split(b'\n',1);z=json.loads(line);assert z['host']==hosts[i] and abs(time.time()-z['t'])<10
+                received[i]=time.monotonic();seen[hosts[i]]=z
+                if armed.exists() and z['candidate']:
+                    low[hosts[i]]=min(z['avail'],low.get(hosts[i],z['avail']))
+                    if z['reason']:reason=hosts[i]+': '+z['reason']
+                    if trial and logged<9600:
+                        with (X/'samples.jsonl').open('ab')as f:f.write(line+b'\n')
+                        logged+=1
+        now=time.monotonic()
+        if any(now-received.get(i,since)>9 for i in range(2)):raise RuntimeError('monitor timed out')
+        if trial and time.time()>j(armed)['until']:reason='trial timed out'
+        if reason:
+            trigger(reason);break
+        if len(seen)==2 and now>=nextbeat:
+            (X/'offline-since').unlink(missing_ok=True)
+            beat=dict(t=time.time(),low=low,latest=seen,boot=boot,monitor_pid=os.getpid());t=ready.with_suffix('.tmp');t.write_text(json.dumps(beat));os.replace(t,ready);nextbeat=now+1
+        if ongoing.exists() and not armed.exists():break
+except Exception as ex:
+    if armed.exists():
+        if not ongoing.exists():trigger(str(ex))
+        else:
+            lost=X/'offline-since'
+            if not lost.exists():record(lost,{'when':time.time()})
+            if time.time()-j(lost)['when']>150 and run('systemctl','--user','is-active','llm-stack.service')=='active':trigger('extended telemetry outage: '+str(ex))
+    raise
+finally:
+    finish();ready.unlink(missing_ok=True)

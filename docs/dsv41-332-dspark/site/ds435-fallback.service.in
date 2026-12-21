@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore paired 118/10 non-draft profile on a DSpark alarm
+StartLimitIntervalSec=600
+StartLimitBurst=3
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -BIu @RUN_ROOT@/roll.py recover
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=1500s
+UMask=0077

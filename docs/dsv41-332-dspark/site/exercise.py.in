@@ -1,0 +1,46 @@
+import base64,hashlib,json,sys,struct,zlib,time,urllib.request as ur,urllib.error as err
+from pathlib import Path as P
+folder=P(__file__).resolve().parent
+phase=sys.argv[1];assert phase in ('baseline','candidate','retained','restored')
+def request(path,data=None,timeout=60):
+    req=ur.Request('http://@LOOPBACK_ENDPOINT@'+path,headers={'Content-Type':'application/json'},data=None if data is None else json.dumps(data).encode())
+    try:
+        with ur.urlopen(req,timeout=timeout) as resp:return json.load(resp)
+    except err.HTTPError as e:raise RuntimeError((e.code,e.read(300))) from None
+
+def ready():
+    state=request('/health',timeout=6)
+    assert state['model']=='deepseek-v4.1-flash' and state['status']=='ok' and not state['warming'] and state['context_length']==1046510,state
+    return state
+
+def picture():
+    def chunk(kind,body):return struct.pack('!I',len(body))+kind+body+struct.pack('!I',zlib.crc32(kind+body))
+    n=448;pixels=(b'\0'+bytes([8,45,245])*n)*n
+    img=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!2I5B',n,n,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b'')
+    return [{'type':'text','text':'Name the solid color shown in the image. Choose red, blue or yellow. Say just the single color word.'},{'type':'image_url','image_url':{'url':'data:image/png;base64,'+base64.b64encode(img).decode()}}]
+
+def complete(text,n,draft,tag):
+    if (folder/'fault').exists() and phase=='candidate':raise RuntimeError('guard activated')
+    obj=dict(model='deepseek-v4.1-flash',messages=[{'role':'user','content':text}],max_tokens=n,temperature=0,draft=draft,stream=False,thinking=False)
+    x=request('/v1/chat/completions',obj,100);y={k:x.get(k)for k in ('id','usage','tensorfold','speculative')};y.update(tag=tag,requested=draft,content=x['choices'][0]['message']['content']);assert y['content'] and len(y['content'])<8000 and x['usage']['completion_tokens']>0
+    t=x['tensorfold'];s=x['speculative'];assert t['drafts']==(draft and phase in ('candidate','retained')),y
+    assert (s['drafted']==0 and s['accepted']==0)or t['drafts'];print(json.dumps({'phase':phase,'case':tag,'tps':round(t['tokens_per_second'],2),'sha':t['token_sha'],'proposed':s['drafted'],'accepted':s['accepted'],'count':x['usage']['completion_tokens'],'usage':x['usage'].get('prompt_tokens_details'),'preview':y['content'][:32]}),flush=True)
+    return y
+
+health0=ready();new=phase in ('candidate','retained');old=json.loads((folder/'baseline.json').read_bytes())
+num='List the first 20 English number words in order, separated by commas. No extra text.'
+code='Write only a Python function called group_by_extension(paths) that groups file paths by lowercase extension; return a dict of lists, include paths without extensions under the empty string. Use pathlib. Then show three assertions.'
+ys=[];base=complete(num,60,True,'numbers');ys.append(base);assert base['content'].strip()==old['content'].strip(),base['content'][:165]
+if new:assert base['speculative']['drafted']>0 and base['speculative']['accepted']>0 and base['speculative']['proposer']['accepted']>0
+if phase in ('baseline','candidate'):
+    off=complete(code,125,False,'code-draft-off');ys.append(off);assert 'group_by_extension' in off['content']
+    if new:
+        on=complete(code,125,True,'code-draft-on');ys.append(on);assert on['speculative']['accepted']>0 and 'group_by_extension' in on['content'];print('code digest match',on['tensorfold']['token_sha']==off['tensorfold']['token_sha'],flush=True)
+    vision=complete(picture(),16,True,'image');ys.append(vision);assert vision['content'].strip().lower().strip('.!')=='blue',vision['content'][:80]
+    block='Use this log lookup. The exact code is ORCHID. Return that word only when asked.\n'+''.join('Entry %05d status: checked and complete.\n'%i for i in range(248))
+    for k,question in enumerate(['Which exact code was given? Just the word.', 'Return the exact code from the first line, only the word.']):
+        row=complete(block+question,18,True,'cached' if k else 'long');ys.append(row);assert 'ORCHID'in row['content'].upper(),row['content']
+    assert row['usage']['prompt_tokens']>2048 and row['usage']['prompt_tokens_details']['cached_tokens']>=2048,row['usage']
+health1=ready()
+with (folder/(phase+'-tests.json')).open('x')as f:json.dump({'health_before':health0,'results':ys,'health_after':health1},f,indent=2)
+print('PASS',phase,flush=True)

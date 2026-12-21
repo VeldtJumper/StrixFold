@@ -1,0 +1,42 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+assert not N.exists() and not P1.exists() and D.resolve()==P0 and sha(B/'inputs_manifest.json')==oldm and sha(C/'strixfold.conf')==oldc and sha(D/'DEPLOY.json')==oldd
+assert shutil.disk_usage(M).free>165*G
+assert json.loads(run('python3','-B',L/'verify_runtime.py','--quick'))['verification']=='quick-pass';checkmem()
+man=j(B/'inputs_manifest.json');c=man['rank_caches'][r];rep=c['build']['report'];assert c['rank']==rep['rank']==r and rep['dspark'] is False
+p=B/f'rank{r}/rank-cache'/rep['file'];assert p.is_file() and not p.is_symlink() and statof(p)[1]==c['bytes'];st=statof(p)
+N.mkdir();dd=N/f'rank{r}/rank-cache';dd.mkdir(parents=True);tmp=dd/'weights.incomplete'
+for z in man['files']:
+ k=z['path'];assert '..' not in k and not k.startswith('/')
+ if r and k.startswith('tower/'):continue
+ src=B/k;dest=N/k;assert src.stat().st_size==z['bytes'] and not src.is_symlink();dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src,dest);assert sha(dest)==z['sha256'];checkmem()
+pre=hashlib.sha256();at=0;start=time.monotonic()
+with p.open('rb',buffering=0)as f,tmp.open('xb',buffering=0)as out:
+ os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_SEQUENTIAL)
+ while at<rep['data_bytes']:
+  n=min(8<<20,rep['data_bytes']-at);v=f.read(n);assert len(v)==n and out.write(v)==n;pre.update(v);at+=n
+  if at%(128<<20)==0 or at==rep['data_bytes']:
+   os.fdatasync(out.fileno());os.posix_fadvise(f.fileno(),0,at,os.POSIX_FADV_DONTNEED);os.posix_fadvise(out.fileno(),0,at,os.POSIX_FADV_DONTNEED);checkmem()
+   if at%(16*G)==0:print('prefix GiB',at/G,round(time.monotonic()-start,2),flush=True)
+ oldhash=pre.copy();idx=f.read(rep['index_bytes']);foot=f.read(16);oldhash.update(idx);oldhash.update(foot)
+ assert len(f.read(1))==0 and struct.unpack('<Q8s',foot)==(at,b'TFDSRK01') and sigh(idx)[:20]in p.name
+ assert oldhash.hexdigest()==c['sha256'] and statof(p)==st and tmp.stat().st_size==at
+record(X/'prefix.json',dict(rank=r,base=c['sha256'],index=sigh(idx),prefix=pre.hexdigest(),data_bytes=at,elapsed=time.monotonic()-start,original=st));print('PASS original file SHA and prefix',host,at,pre.hexdigest())

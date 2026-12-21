@@ -11,7 +11,7 @@ const edit_mod = @import("edit.zig");
 const dio = @import("core").direct_io;
 
 /// The largest stretch of the rank cache read whole for one layer's experts.
-const max_span = 4 << 30;
+const max_span = 8 << 20;
 /// The size of one direct read within such a stretch.
 const span_piece = 64 << 20;
 
@@ -100,7 +100,32 @@ pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, 
 /// A device tensor by the Python engine's dotted name.
 pub const Named = struct { name: []u8, ptr: u64, len: usize };
 
+// Only the private, single-stream, graph-free path enables this. Gather the exact
+// bfloat16 rows in request order from the authenticated open rank file. The stream
+// uses a local identity row array at embedInit; original token IDs are unchanged.
+pub const EmbeddingRows = struct {
+    io: std.Io,
+    file: std.Io.File,
+    offset: u64,
+    width: usize,
+    count: usize,
+    buf: []u8,
+    device_ids: u64,
+
+    pub fn gather(er: *const EmbeddingRows, ids: []const i64) ![]const u8 {
+        if (er.width == 0 or ids.len == 0 or ids.len > er.buf.len / er.width) return error.BadEmbedBatch;
+        for (ids, 0..) |id, i| {
+            if (id < 0 or id >= er.count) return error.BadEmbedId;
+            const which: usize = @intCast(id);
+            const dst = er.buf[i * er.width ..][0..er.width];
+            if (try er.file.readPositionalAll(er.io, dst, er.offset + which * er.width) != er.width) return error.ShortRead;
+        }
+        return er.buf[0 .. ids.len * er.width];
+    }
+};
+
 pub const Weights = struct {
+    embed_rows: ?EmbeddingRows = null,
     gpa: std.mem.Allocator,
     embed: u64 = 0, // [V, d] bf16
     norm: u64 = 0,
@@ -114,6 +139,7 @@ pub const Weights = struct {
     bytes: u64 = 0,
 
     pub fn deinit(w: *Weights) void {
+        if (w.embed_rows) |er| w.gpa.free(er.buf);
         for (w.buffers.items) |*b| b.free();
         for (w.named.items) |n| w.gpa.free(n.name);
         w.buffers.deinit(w.gpa);
@@ -214,6 +240,14 @@ const Loader = struct {
     /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
     fn entry(L: *Loader, key: []const u8) ![]u8 {
         if (L.spanned(key)) |bytes| return bytes;
+        // One bounded direct read at a time, not a multi-GiB layer staging buffer.
+        if (L.src == .cache and std.mem.indexOf(u8, key, ".ffn.experts.") != null) {
+            const ent = L.src.cache.index.get(key) orelse return error.MissingEntry;
+            if (ent.bytes <= max_span) {
+                try L.readSpan(ent.offset, ent.offset + ent.bytes);
+                return L.spanned(key) orelse error.ShortRead;
+            }
+        }
         try L.host.resize(L.gpa, try L.src.size(key));
         try L.src.read(key, L.host.items);
         return L.host.items;
@@ -607,16 +641,39 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
     defer L.deinit();
-    w.embed = try L.plain("embed.weight", null);
+    if (std.c.getenv("TF_DS_PAGE_EMBED") != null) {
+        if (src != .cache or c.vocab != 129280 or c.hidden != 5120) return error.BadEmbedProfile;
+        if (dspark and (s.world != 2 or c.dspark_block != 5 or c.dspark_noise != 128799)) return error.BadEmbedProfile;
+        const e = src.cache.index.get("embed.weight|None") orelse return error.MissingEntry;
+        const width = c.hidden * 2;
+        if (e.dtype != .bf16 or e.offset != 0 or e.bytes != c.vocab * width) return error.BadSize;
+        var ids: [256]i64 = undefined;
+        for (&ids, 0..) |*id, i| id.* = @intCast(i);
+        const local_ids = try L.upload("local_embed_ids", std.mem.sliceAsBytes(&ids));
+        const buf = try gpa.alloc(u8, ids.len * width);
+        w.embed_rows = .{ .io = src.cache.io, .file = src.cache.file, .offset = e.offset, .width = width, .count = c.vocab, .buf = buf, .device_ids = local_ids };
+        @memset(buf, 0);
+        w.embed = try L.upload("local_embed_rows", buf);
+        std.log.info("long332 embedding: bounded BF16 read-through {d} rows, rank file offset {d}", .{ ids.len, e.offset });
+    } else {
+        w.embed = try L.plain("embed.weight", null);
+    }
+    L.host.clearAndFree(gpa);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
     w.head = try L.linear("head", vr, null);
     if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
     w.vocab_lo = vr[0];
     w.vocab_hi = vr[1];
+    L.host.clearAndFree(gpa);
+    L.aux.clearAndFree(gpa);
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
-    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
+    for (0..c.layers) |i| {
+        w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
+        if (L.host.capacity > (32 << 20)) L.host.clearAndFree(gpa);
+        if (L.aux.capacity > (32 << 20)) L.aux.clearAndFree(gpa);
+    }
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);
@@ -636,7 +693,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
         };
     }
-    if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
+    if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read directly in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
 }
 
@@ -717,4 +774,23 @@ test "rank cache span: entries read whole come back byte for byte, the rest one 
     const tail = try L.entry("after");
     try std.testing.expectEqual(@as(usize, 9000), tail.len);
     for (tail) |b| try std.testing.expectEqual(@as(u8, 5), b);
+}
+
+test "row reader retains exact bytes with repeated and unordered ids and rejects out of range" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows.bin", .data = "zzABCDwxyz0123" });
+    var file = try tmp.dir.openFile(io, "rows.bin", .{});
+    defer file.close(io);
+    var buf: [16]u8 = undefined;
+    const er: EmbeddingRows = .{ .io = io, .file = file, .offset = 2, .width = 4, .count = 3, .buf = &buf, .device_ids = 0 };
+    try std.testing.expectEqualStrings("0123ABCD0123wxyz", try er.gather(&.{ 2, 0, 2, 1 }));
+    try std.testing.expectEqualStrings("wxyz", try er.gather(&.{1}));
+    try std.testing.expectError(error.BadEmbedId, er.gather(&.{-1}));
+    try std.testing.expectError(error.BadEmbedId, er.gather(&.{3}));
+    try std.testing.expectError(error.BadEmbedBatch, er.gather(&.{ 0, 0, 0, 0, 0 }));
+    var short = er;
+    short.offset += 1;
+    try std.testing.expectError(error.ShortRead, short.gather(&.{2}));
 }

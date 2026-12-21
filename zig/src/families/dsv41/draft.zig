@@ -153,7 +153,7 @@ pub const PassGraphs = struct {
         const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race };
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
         try gpu.graph.beginCapture(e.s, .thread_local);
-        dr.body(e, ch, pool, N, steps, race, null) catch |err| {
+        dr.body(e, ch, pool, N, steps, race, dr.row(0), null) catch |err| {
             if (gpu.graph.endCapture(e.s)) |got| {
                 var x = got;
                 x.deinit();
@@ -487,6 +487,9 @@ pub const Drafter = struct {
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
         }
+        // Upload on the same ordered stream as the verifier, before the pass reads these rows.
+        const emb = try passEmbeddings(e.w.embed_rows, dr.graphs != null, hv[0..R], dr.row(0));
+        if (emb.data.len != 0) try prompt.upload(e, e.w.embed, emb.data.ptr, emb.data.len);
         try prompt.upload(e, dr.rows, &hv, hv.len * 8);
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         // the Markov loop's out [N, steps + 1]: each stream's last token first
@@ -494,7 +497,7 @@ pub const Drafter = struct {
         var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
-        if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
+        if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, emb.device_ids, probe);
         // one host read: the drafts and the confidences
         try e.s.synchronize();
         var hc: [max_streams * max_block]f32 = undefined;
@@ -510,14 +513,14 @@ pub const Drafter = struct {
 
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
     /// inputs uploaded, a sampled pass's keys too): what a pass graph captures; `race` draws the steps with the keys.
-    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool, probe: ?Probe) !void {
+    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool, embed_ids: u64, probe: ?Probe) !void {
         const c = e.c;
         const t = e.t;
         const n = dr.n;
         const R = N * n;
         const d = c.hidden;
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
-        try tri_basic.embedInit(t, e.w.embed, dr.row(0), dr.h, dr.pre, R, d, c.hc);
+        try tri_basic.embedInit(t, e.w.embed, embed_ids, dr.h, dr.pre, R, d, c.hc);
         // _stages_fused
         var h = dr.h;
         var spare = dr.h_alt;
@@ -760,4 +763,44 @@ test "draft depths and pass steps as multi.py takes them" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+// A pass begins with one global token and repeated noise ids per stream. Only embedInit
+// uses local ids; keep the originals for the Markov head, sampling and verification.
+const PassRows = struct { data: []const u8, device_ids: u64 };
+fn passEmbeddings(paged: ?weights.EmbeddingRows, capture: bool, ids: []const i64, global: u64) !PassRows {
+    if (paged) |er| {
+        if (capture) return error.BadEmbedProfile;
+        return .{ .data = try er.gather(ids), .device_ids = er.device_ids };
+    }
+    return .{ .data = &.{}, .device_ids = global };
+}
+
+test "DSpark paged rows: exact global IDs including high noise map to bounded local embeddings" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const vocab = 129280;
+    const table = try std.testing.allocator.alloc(u8, vocab * 2);
+    defer std.testing.allocator.free(table);
+    for (0..vocab) |i| std.mem.writeInt(u16, table[2 * i ..][0..2], @truncate(i), .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture", .data = table });
+    var file = try tmp.dir.openFile(io, "fixture", .{});
+    defer file.close(io);
+    var buf: [10]u8 = undefined;
+    const er: weights.EmbeddingRows = .{ .io = io, .file = file, .offset = 0, .width = 2, .count = vocab, .buf = &buf, .device_ids = 77 };
+    const ids = [_]i64{ 129279, 128799, 128799, 128799, 128799 };
+    const got = try passEmbeddings(er, false, &ids, 1234);
+    try std.testing.expectEqual(@as(u64, 77), got.device_ids);
+    for (ids, 0..) |id, i| {
+        const at: usize = @intCast(2 * id);
+        try std.testing.expectEqualSlices(u8, table[at..][0..2], got.data[2 * i ..][0..2]);
+    }
+    try std.testing.expectEqual(@as(i64, 129279), ids[0]);
+    try std.testing.expectError(error.BadEmbedProfile, passEmbeddings(er, true, &ids, 1234));
+    try std.testing.expectError(error.BadEmbedId, passEmbeddings(er, false, &.{129280}, 1234));
+    try std.testing.expectError(error.BadEmbedBatch, passEmbeddings(er, false, &.{ 1, 2, 3, 4, 5, 6 }, 1234));
+    const resident = try passEmbeddings(null, true, &ids, 1234);
+    try std.testing.expectEqual(@as(u64, 1234), resident.device_ids);
+    try std.testing.expectEqual(@as(usize, 0), resident.data.len);
 }

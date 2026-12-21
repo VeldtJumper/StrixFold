@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Run the upstream rank command in the foreground, supervised by systemd.
+set -euo pipefail
+export TF_SERVE_CONF="$HOME/.config/llm-stack/strixfold.conf"
+TOOLS="$HOME/tfp/deploy/current/tools/dsv41-hip"
+source "$TOOLS/serve_lib.sh"
+case $(hostname) in @NODE0@) RANK=0;; @NODE1@) RANK=1;; *) exit 1;; esac
+serve_load "$RANK"
+# Site verification preserves the staged full-byte conversion provenance.
+python3 "$HOME/.local/lib/llm-stack/verify_runtime.py" --quick
+serve_check
+serve_idle
+serve_env
+[[ $DRAFTS == 1 && $GRAPHS == 0 && $PREFILL_SPLIT == 0 && $STREAMS == 1 && $MEMORY_LIMIT_GB == 120 && $MEMORY_RESERVE_GIB == 4 && $CONTEXT == 1046528 && $MODALITIES == text_image && $PROMPT_CACHE_GIB == 1 ]]
+SERVE_ENV+=(TF_DS_LONG_256=1 TF_DS_PAGE_EMBED=1)
+SERVE_ENV+=(LD_LIBRARY_PATH="$STRIXFOLD_LD_LIBRARY_PATH" ROCM_PATH="$STRIXFOLD_ROCM_PATH")
+serve_cmd
+if [[ $RANK == 0 ]]; then
+  SERVE_CMD+=(--alias live --alias strixfold)
+fi
+mkdir -p "$HOME/.local/state/llm-stack/strixfold"
+serve_resolved "$HOME/.local/state/llm-stack/strixfold/resolved-rank$RANK.json"
+cd "$HOME/.local/state/llm-stack/strixfold"
+exec taskset -c "$ENGINE_CPUS" env -i "${SERVE_ENV[@]}" "${SERVE_CMD[@]}"

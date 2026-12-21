@@ -1,0 +1,330 @@
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -11,7 +11,7 @@
+ const dio = @import("core").direct_io;
+ 
+ /// The largest stretch of the rank cache read whole for one layer's experts.
+-const max_span = 4 << 30;
++const max_span = 8 << 20;
+ /// The size of one direct read within such a stretch.
+ const span_piece = 64 << 20;
+ 
+@@ -100,7 +100,32 @@
+ /// A device tensor by the Python engine's dotted name.
+ pub const Named = struct { name: []u8, ptr: u64, len: usize };
+ 
++// Only the private, single-stream, graph-free path enables this. Gather the exact
++// bfloat16 rows in request order from the authenticated open rank file. The stream
++// uses a local identity row array at embedInit; original token IDs are unchanged.
++pub const EmbeddingRows = struct {
++    io: std.Io,
++    file: std.Io.File,
++    offset: u64,
++    width: usize,
++    count: usize,
++    buf: []u8,
++    device_ids: u64,
++
++    pub fn gather(er: *const EmbeddingRows, ids: []const i64) ![]const u8 {
++        if (er.width == 0 or ids.len == 0 or ids.len > er.buf.len / er.width) return error.BadEmbedBatch;
++        for (ids, 0..) |id, i| {
++            if (id < 0 or id >= er.count) return error.BadEmbedId;
++            const which: usize = @intCast(id);
++            const dst = er.buf[i * er.width ..][0..er.width];
++            if (try er.file.readPositionalAll(er.io, dst, er.offset + which * er.width) != er.width) return error.ShortRead;
++        }
++        return er.buf[0 .. ids.len * er.width];
++    }
++};
++
+ pub const Weights = struct {
++    embed_rows: ?EmbeddingRows = null,
+     gpa: std.mem.Allocator,
+     embed: u64 = 0, // [V, d] bf16
+     norm: u64 = 0,
+@@ -114,6 +139,7 @@
+     bytes: u64 = 0,
+ 
+     pub fn deinit(w: *Weights) void {
++        if (w.embed_rows) |er| w.gpa.free(er.buf);
+         for (w.buffers.items) |*b| b.free();
+         for (w.named.items) |n| w.gpa.free(n.name);
+         w.buffers.deinit(w.gpa);
+@@ -214,6 +240,14 @@
+     /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
+     fn entry(L: *Loader, key: []const u8) ![]u8 {
+         if (L.spanned(key)) |bytes| return bytes;
++        // One bounded direct read at a time, not a multi-GiB layer staging buffer.
++        if (L.src == .cache and std.mem.indexOf(u8, key, ".ffn.experts.") != null) {
++            const ent = L.src.cache.index.get(key) orelse return error.MissingEntry;
++            if (ent.bytes <= max_span) {
++                try L.readSpan(ent.offset, ent.offset + ent.bytes);
++                return L.spanned(key) orelse error.ShortRead;
++            }
++        }
+         try L.host.resize(L.gpa, try L.src.size(key));
+         try L.src.read(key, L.host.items);
+         return L.host.items;
+@@ -607,16 +641,38 @@
+     errdefer w.deinit();
+     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+     defer L.deinit();
+-    w.embed = try L.plain("embed.weight", null);
++    if (std.c.getenv("TF_DS_PAGE_EMBED") != null) {
++        if (dspark or src != .cache or c.vocab != 129280 or c.hidden != 5120) return error.BadEmbedProfile;
++        const e = src.cache.index.get("embed.weight|None") orelse return error.MissingEntry;
++        const width = c.hidden * 2;
++        if (e.dtype != .bf16 or e.offset != 0 or e.bytes != c.vocab * width) return error.BadSize;
++        var ids: [256]i64 = undefined;
++        for (&ids, 0..) |*id, i| id.* = @intCast(i);
++        const local_ids = try L.upload("local_embed_ids", std.mem.sliceAsBytes(&ids));
++        const buf = try gpa.alloc(u8, ids.len * width);
++        w.embed_rows = .{ .io = src.cache.io, .file = src.cache.file, .offset = e.offset, .width = width, .count = c.vocab, .buf = buf, .device_ids = local_ids };
++        @memset(buf, 0);
++        w.embed = try L.upload("local_embed_rows", buf);
++        std.log.info("long332 embedding: bounded BF16 read-through {d} rows, rank file offset {d}", .{ ids.len, e.offset });
++    } else {
++        w.embed = try L.plain("embed.weight", null);
++    }
++    L.host.clearAndFree(gpa);
+     w.norm = try L.plain("norm.weight", null);
+     const vr = s.headCols(c);
+     w.head = try L.linear("head", vr, null);
+     if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
+     w.vocab_lo = vr[0];
+     w.vocab_hi = vr[1];
++    L.host.clearAndFree(gpa);
++    L.aux.clearAndFree(gpa);
+     w.layers = try gpa.alloc(Layer, c.layers);
+     var nb: [64]u8 = undefined;
+-    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
++    for (0..c.layers) |i| {
++        w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
++        if (L.host.capacity > (32 << 20)) L.host.clearAndFree(gpa);
++        if (L.aux.capacity > (32 << 20)) L.aux.clearAndFree(gpa);
++    }
+     if (dspark and c.dspark_block > 0) {
+         const blocks = try gpa.alloc(Layer, c.draft_layers);
+         errdefer gpa.free(blocks);
+@@ -636,7 +692,7 @@
+             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
+         };
+     }
+-    if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
++    if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read directly in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
+     return w;
+ }
+ 
+@@ -717,4 +773,23 @@
+     const tail = try L.entry("after");
+     try std.testing.expectEqual(@as(usize, 9000), tail.len);
+     for (tail) |b| try std.testing.expectEqual(@as(u8, 5), b);
++}
++
++test "row reader retains exact bytes with repeated and unordered ids and rejects out of range" {
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{ .iterate = true });
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "rows.bin", .data = "zzABCDwxyz0123" });
++    var file = try tmp.dir.openFile(io, "rows.bin", .{});
++    defer file.close(io);
++    var buf: [16]u8 = undefined;
++    const er: EmbeddingRows = .{ .io = io, .file = file, .offset = 2, .width = 4, .count = 3, .buf = &buf, .device_ids = 0 };
++    try std.testing.expectEqualStrings("0123ABCD0123wxyz", try er.gather(&.{ 2, 0, 2, 1 }));
++    try std.testing.expectEqualStrings("wxyz", try er.gather(&.{1}));
++    try std.testing.expectError(error.BadEmbedId, er.gather(&.{-1}));
++    try std.testing.expectError(error.BadEmbedId, er.gather(&.{3}));
++    try std.testing.expectError(error.BadEmbedBatch, er.gather(&.{ 0, 0, 0, 0, 0 }));
++    var short = er;
++    short.offset += 1;
++    try std.testing.expectError(error.ShortRead, short.gather(&.{2}));
+ }
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -72,8 +72,8 @@
+     reserved: usize = 0,
+ 
+     const max_blocks = 1024;
+-    const block: usize = 256 << 20;
+-    const own: usize = 64 << 20;
++    const block: usize = 32 << 20;
++    const own: usize = 8 << 20;
+ 
+     pub fn init(d: *const gpu.Driver, bytes: usize) !Arena {
+         var a: Arena = .{ .d = d };
+@@ -447,7 +447,7 @@
+                 try e.s.synchronize(); // (the host copy is freed next)
+             }
+             if (tri_index.prunes(ch.max_comp, c.index_topk)) {
+-                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
++                ch.pbufs = .{ .tpos = try a.take(@min(pruned_rows, cap) * c.index_topk * 8), .cand = try a.take(@min(pruned_rows, cap) * c.index_topk * tri_index.tile * 8), .every = ch.every };
+             }
+         }
+         for (e.w.layers) |lay| {
+@@ -773,7 +773,12 @@
+     try upload(e, ch.ids, ids.ptr, n * 8);
+     ch.pos = ch.pos0;
+     try upload(e, ch.pos, host_pos.ptr, n * 8);
+-    try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
++    if (e.w.embed_rows) |er| {
++        const data = try er.gather(ids);
++        try upload(e, e.w.embed, data.ptr, data.len);
++    }
++    const local_ids = if (e.w.embed_rows) |er| er.device_ids else ch.ids;
++    try tri_basic.embedInit(e.t, e.w.embed, local_ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+ }
+ 
+ /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
+@@ -1074,7 +1079,7 @@
+     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
+     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+     const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
+-    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
++    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > @min(pruned_rows, ch.cap) or ch.pbufs.cand == 0)) return error.ChunkTooLong;
+     // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
+     // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
+     // the pool keeps each block with a finite score (the newest pinned: it holds the row's last visible key) and
+
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1012,6 +1012,11 @@
+     rd.has_cblk = false;
+     rd.kk = 0;
+     try setGlue(e, rd, rows);
++    if (w.embed_rows) |er| {
++        if (graphs != null) return error.BadEmbedProfile;
++        const data = try er.gather(rows.ids);
++        try prompt.upload(e, w.embed, data.ptr, data.len);
++    }
+     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
+     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
+     // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
+@@ -1061,7 +1066,8 @@
+     const d = c.hidden;
+     if (li == 0) {
+         try rd.mark(e, .start);
+-        try tri_basic.embedInit(t, w.embed, rd.ids, cy.h, cy.pre, R, d, c.hc);
++        const local_ids = if (w.embed_rows) |er| er.device_ids else rd.ids;
++        try tri_basic.embedInit(t, w.embed, local_ids, cy.h, cy.pre, R, d, c.hc);
+         try rd.mark(e, .embed);
+     }
+     var sh = cy.sh;
+
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -55,8 +55,33 @@
+ /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
+ pub const frame_protocol = 7;
+ 
+-/// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
++// The smoke build keeps the protocol chunk size and only reduces its short prompt workspace.
++test "scratch smoke: smaller unsplit prefill without altering lane alignment" {
++    const env = struct {
++        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++    };
++    defer _ = env.unsetenv("TF_DS_SMOKE_512");
++    try std.testing.expectEqual(@as(c_int, 0), env.setenv("TF_DS_SMOKE_512", "1", 1));
++    try std.testing.expectEqual([2]usize{ 512, 0 }, chunkCaps(0));
++    try std.testing.expectEqual([2]usize{ 1024, 1024 }, chunkCaps(256));
++}
++
++pub fn prefillRows(split_min: usize, remaining: usize) usize {
++    return @min(if (split_min == 0) chunkCaps(0)[0] else chunk_rows, remaining);
++}
++
+ pub fn chunkCaps(split_min: usize) [2]usize {
++    if (split_min == 0) {
++        if (std.c.getenv("TF_DS_LONG_256")) |v| {
++            if (std.mem.eql(u8, std.mem.span(v), "1")) return .{ 256, 0 };
++        }
++    }
++    if (split_min == 0) {
++        if (std.c.getenv("TF_DS_SMOKE_512")) |v| {
++            if (std.mem.eql(u8, std.mem.span(v), "1")) return .{ 512, 0 };
++        }
++    }
+     return if (split_min > 0) .{ chunk_rows / 2, chunk_rows / 2 } else .{ chunk_rows, 0 };
+ }
+ 
+@@ -557,7 +582,7 @@
+             };
+             m.tables = try engram_io.Tables.open(gpa, io, edir);
+             m.epool = try engram_io.Pool.init(gpa, io, 64);
+-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
++            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, prefillRows(m.split_min, chunk_rows));
+             if (o.engram_aio) {
+                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
+                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
+@@ -944,6 +969,22 @@
+     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
+     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
+         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
++        // Keep aligned frames and absolute positions. Run every row in bounded pieces on both ranks.
++        if (m.split_min == 0 and m.ch.cap < chunk_rows) {
++            var pos = start;
++            var head = false;
++            while (pos < start + n) {
++                const take = prefillRows(0, start + n - pos);
++                if (take == 0 or take > m.ch.cap) return error.ChunkTooLong;
++                head = try m.fillWhole(seq[0 .. pos + take], pos, take, replay);
++                pos += take;
++            }
++            if (pos % 16384 == 0 or pos == m.fill_seq.len) {
++                try m.stream.synchronize();
++                std.log.info("long332 rank={d} processed={d} total={d} workspace={d}", .{ m.rank, pos, m.fill_seq.len, m.ch.cap });
++            }
++            return head;
++        }
+         if (m.split_min > 0) {
+             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
+             if (s >= m.split_min or n > m.ch.cap) {
+@@ -1039,7 +1080,7 @@
+                         ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
+                 } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
+                     // the next chunk's rows while this one's layers run
+-                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
++                    const nn = prefillRows(m.split_min, m.fill_seq.len - start - n);
+                     eh.ahead_start = start + n;
+                     eh.ahead_n = nn;
+                     eh.ahead_ready = .{ false, false };
+@@ -1098,7 +1139,7 @@
+             if (!eh.ahead_ready[j + 1])
+                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
+         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
+-            const nn = @min(chunk_rows, m.fill_seq.len - start - n);
++            const nn = prefillRows(m.split_min, m.fill_seq.len - start - n);
+             eh.ahead_start = start + n;
+             eh.ahead_n = nn;
+             eh.ahead_ready = .{ false, false };
+@@ -1561,4 +1602,29 @@
+     // the namespace's directory name (pd.namespaceOf) differs too
+     const pd = @import("core").prompt_disk;
+     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
++}
++
++test "private long: bounded frames cover 513k, replay tail and short inputs with no gaps" {
++    const env = struct {
++        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++    };
++    defer _ = env.unsetenv("TF_DS_LONG_256");
++    try std.testing.expectEqual(@as(c_int, 0), env.setenv("TF_DS_LONG_256", "1", 1));
++    const cap = chunkCaps(0)[0];
++    try std.testing.expectEqual(@as(usize, 256), cap);
++    try std.testing.expectEqual([2]usize{ 1024, 1024 }, chunkCaps(256));
++    for ([_]usize{ 1, 127, 128, 129, 256, 257, 2048, 2049, 512970, 512987, 512988, 524270 }) |len| {
++        var at: usize = 0;
++        var tail: usize = 0;
++        while (at < len) {
++            const n = prefillRows(0, len - at);
++            try std.testing.expect(n > 0 and n <= cap and n <= len - at);
++            try std.testing.expect(at % 128 == 0);
++            tail += (at + n) -| @max(at, len -| 128);
++            at += n;
++        }
++        try std.testing.expectEqual(len, at);
++        try std.testing.expectEqual(@min(len, 128), tail);
++    }
+ }
+

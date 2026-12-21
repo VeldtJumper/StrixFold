@@ -1,0 +1,7 @@
+import json,sys,urllib.request as u
+host='http://@LOOPBACK_ENDPOINT@'
+def get(path,ob=None):
+ with u.urlopen(u.Request(host+path,data=None if ob is None else json.dumps(ob).encode(),headers={'Content-Type':'application/json'}),timeout=45)as f:return json.load(f)
+h=get('/health');assert h['status']=='ok'and not h['warming']and h['context_length']==1046510 and not h['live']['connections']and not h['live']['waiting']
+msg='List the first 20 English number words in order, separated by commas. No extra text.'
+x=get('/v1/chat/completions',{'model':h['model'],'messages':[{'role':'user','content':msg}],'temperature':0,'max_tokens':60,'thinking':False,'draft':True,'stream':False});y={k:x.get(k) for k in ('id','usage','tensorfold','speculative')};y['content']=x['choices'][0]['message']['content'];print(json.dumps(y),flush=True);assert x['tensorfold']['drafts'] and x['speculative']['drafted']>0 and x['speculative']['accepted']>0, 'no real draft acceptance'

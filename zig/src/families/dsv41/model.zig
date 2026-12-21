@@ -55,8 +55,33 @@ pub const chunk_rows = 2048;
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
+// The smoke build keeps the protocol chunk size and only reduces its short prompt workspace.
+test "scratch smoke: smaller unsplit prefill without altering lane alignment" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = env.unsetenv("TF_DS_SMOKE_512");
+    try std.testing.expectEqual(@as(c_int, 0), env.setenv("TF_DS_SMOKE_512", "1", 1));
+    try std.testing.expectEqual([2]usize{ 512, 0 }, chunkCaps(0));
+    try std.testing.expectEqual([2]usize{ 1024, 1024 }, chunkCaps(256));
+}
+
+pub fn prefillRows(split_min: usize, remaining: usize) usize {
+    return @min(if (split_min == 0) chunkCaps(0)[0] else chunk_rows, remaining);
+}
+
 pub fn chunkCaps(split_min: usize) [2]usize {
+    if (split_min == 0) {
+        if (std.c.getenv("TF_DS_LONG_256")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "1")) return .{ 256, 0 };
+        }
+    }
+    if (split_min == 0) {
+        if (std.c.getenv("TF_DS_SMOKE_512")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "1")) return .{ 512, 0 };
+        }
+    }
     return if (split_min > 0) .{ chunk_rows / 2, chunk_rows / 2 } else .{ chunk_rows, 0 };
 }
 
@@ -287,6 +312,7 @@ pub const Model = struct {
         m.engram_dir = if (o.engram_dir) |e| try a.dupe(u8, e) else null;
         m.token_map = if (o.token_map) |t| try a.dupe(u8, t) else null;
         if (o.streams == 0 or o.streams > max_streams) return error.BadStreams;
+        if (std.c.getenv("TF_DS_PAGE_EMBED") != null and (o.graphs or o.streams != 1 or o.world != 2 or o.round_rows > 256)) return error.BadEmbedProfile;
         m.streams = o.streams;
         const profile: draft.scheduler_costs.Profile = .{ .round_ms = o.round_ms orelse &draft.round_ms, .draft_ms = o.draft_ms };
         try profile.validate();
@@ -512,6 +538,7 @@ pub const Model = struct {
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
         const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
+        if (m.w.embed_rows != null and (caps[0] > 256 or caps[1] != 0)) return error.BadEmbedProfile;
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
         if (caps[1] > 0) m.ch2 = try prompt.Chunk.init(&m.eng, &m.arena, caps[1], m.context_cap);
@@ -557,7 +584,7 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, prefillRows(m.split_min, chunk_rows));
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
@@ -944,6 +971,22 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        // Keep aligned frames and absolute positions. Run every row in bounded pieces on both ranks.
+        if (m.split_min == 0 and m.ch.cap < chunk_rows) {
+            var pos = start;
+            var head = false;
+            while (pos < start + n) {
+                const take = prefillRows(0, start + n - pos);
+                if (take == 0 or take > m.ch.cap) return error.ChunkTooLong;
+                head = try m.fillWhole(seq[0 .. pos + take], pos, take, replay);
+                pos += take;
+            }
+            if (pos % 16384 == 0 or pos == m.fill_seq.len) {
+                try m.stream.synchronize();
+                std.log.info("long332 rank={d} processed={d} total={d} workspace={d}", .{ m.rank, pos, m.fill_seq.len, m.ch.cap });
+            }
+            return head;
+        }
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1039,7 +1082,7 @@ pub const Model = struct {
                         ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
                 } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
                     // the next chunk's rows while this one's layers run
-                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+                    const nn = prefillRows(m.split_min, m.fill_seq.len - start - n);
                     eh.ahead_start = start + n;
                     eh.ahead_n = nn;
                     eh.ahead_ready = .{ false, false };
@@ -1098,7 +1141,7 @@ pub const Model = struct {
             if (!eh.ahead_ready[j + 1])
                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+            const nn = prefillRows(m.split_min, m.fill_seq.len - start - n);
             eh.ahead_start = start + n;
             eh.ahead_n = nn;
             eh.ahead_ready = .{ false, false };
@@ -1561,4 +1604,29 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+test "private long: bounded frames cover 513k, replay tail and short inputs with no gaps" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer _ = env.unsetenv("TF_DS_LONG_256");
+    try std.testing.expectEqual(@as(c_int, 0), env.setenv("TF_DS_LONG_256", "1", 1));
+    const cap = chunkCaps(0)[0];
+    try std.testing.expectEqual(@as(usize, 256), cap);
+    try std.testing.expectEqual([2]usize{ 1024, 1024 }, chunkCaps(256));
+    for ([_]usize{ 1, 127, 128, 129, 256, 257, 2048, 2049, 512970, 512987, 512988, 524270 }) |len| {
+        var at: usize = 0;
+        var tail: usize = 0;
+        while (at < len) {
+            const n = prefillRows(0, len - at);
+            try std.testing.expect(n > 0 and n <= cap and n <= len - at);
+            try std.testing.expect(at % 128 == 0);
+            tail += (at + n) -| @max(at, len -| 128);
+            at += n;
+        }
+        try std.testing.expectEqual(len, at);
+        try std.testing.expectEqual(@min(len, 128), tail);
+    }
 }

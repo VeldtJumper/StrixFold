@@ -1,0 +1,33 @@
+{
+  "live": [
+    {
+      "conf_hash": "2dbcca78b11f27bec85c8d6e00cae960ff453b19b9fd2a632664427b6acf8446",
+      "index": "a38d68f7e173238fce6510150c60cf8c7c29c00ef3d17738d76995894fc55dab",
+      "live_bytes": 117085258432,
+      "live_file": 117098311122,
+      "patched": "8ac714fc994e77bde184f519477c0be691ab9cb9443ee42eae76cc88863f6c16",
+      "recipe": "7542583e665e2b40f7909dff8872f1eefaaaca21c110e3693a55905bf66769f4",
+      "source": "d002b1b39b344b53c0ebaf63c576f8c1c968963bf57a6b2b80e0ada0d9b18147",
+      "stage": "666345e7887dc87546e906026d818278b1604f13c4687a6bd2110aebc1137923"
+    },
+    {
+      "conf_hash": "2dbcca78b11f27bec85c8d6e00cae960ff453b19b9fd2a632664427b6acf8446",
+      "index": "d06e3f0c785d953cce1a16311689ef0145ef5021e56c1975c4e0de56a6a26a17",
+      "live_bytes": 117085258432,
+      "live_file": 117098727783,
+      "patched": "8ac714fc994e77bde184f519477c0be691ab9cb9443ee42eae76cc88863f6c16",
+      "recipe": "7542583e665e2b40f7909dff8872f1eefaaaca21c110e3693a55905bf66769f4",
+      "source": "d002b1b39b344b53c0ebaf63c576f8c1c968963bf57a6b2b80e0ada0d9b18147",
+      "stage": "666345e7887dc87546e906026d818278b1604f13c4687a6bd2110aebc1137923"
+    }
+  ],
+  "prior": {
+    "rank0": "f3ab930ae796f20ec3ca23623077cb77a8e048811aba0b634c03255ed08e44c1",
+    "rank1": "736a887872f5cd8e0ed6d113262f16e3a614428f9bae68b2eab79c6898e2bcdd"
+  },
+  "tools": {
+    "input_common.py": "5da4a5b2acd9e183707240a3be6ed2ae749e190308d7b0f9a4cc342f16875c24",
+    "inventory_checkpoint.py": "6d199a8fdbcd67df6623c959f0cb42b33b2bb4b4be18f50e9222a3cb92f21806",
+    "snapshot_files.py": "bd1ad8247f255d95995ee222689f9a4ffb3a5daeab128e6391b03240270d1bc7"
+  }
+}

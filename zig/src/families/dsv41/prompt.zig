@@ -72,8 +72,8 @@ pub const Arena = struct {
     reserved: usize = 0,
 
     const max_blocks = 1024;
-    const block: usize = 256 << 20;
-    const own: usize = 64 << 20;
+    const block: usize = 32 << 20;
+    const own: usize = 8 << 20;
 
     pub fn init(d: *const gpu.Driver, bytes: usize) !Arena {
         var a: Arena = .{ .d = d };
@@ -447,7 +447,7 @@ pub const Chunk = struct {
                 try e.s.synchronize(); // (the host copy is freed next)
             }
             if (tri_index.prunes(ch.max_comp, c.index_topk)) {
-                ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
+                ch.pbufs = .{ .tpos = try a.take(@min(pruned_rows, cap) * c.index_topk * 8), .cand = try a.take(@min(pruned_rows, cap) * c.index_topk * tri_index.tile * 8), .every = ch.every };
             }
         }
         for (e.w.layers) |lay| {
@@ -773,7 +773,12 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
     try upload(e, ch.pos, host_pos.ptr, n * 8);
-    try tri_basic.embedInit(e.t, e.w.embed, ch.ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
+    if (e.w.embed_rows) |er| {
+        const data = try er.gather(ids);
+        try upload(e, e.w.embed, data.ptr, data.len);
+    }
+    const local_ids = if (e.w.embed_rows) |er| er.device_ids else ch.ids;
+    try tri_basic.embedInit(e.t, e.w.embed, local_ids, ch.h, ch.pre, n, e.c.hidden, e.c.hc);
 }
 
 /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
@@ -1074,7 +1079,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
     const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
-    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
+    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > @min(pruned_rows, ch.cap) or ch.pbufs.cand == 0)) return error.ChunkTooLong;
     // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
     // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
     // the pool keeps each block with a finite score (the newest pinned: it holds the row's last visible key) and

@@ -1,0 +1,118 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+
+import fcntl,signal,threading,concurrent.futures,shlex,traceback
+assert host=='@NODE0@'and sha(L/'llm_stack.py')=='6026f1b6916ee86e753739ed4b245458193f0056025f02278ed3a50cade3d119'
+sys.path.insert(0,str(L));import llm_stack as stack
+armed=X/'armed';accepted=X/'accepted';fault=X/'fault';rolled=X/'restored';beat=P(os.environ['XDG_RUNTIME_DIR'])/'ds435.guard.json';ctl=stack.Controller();name='strixfold';version='ds435-try';peers=['@NODE0@','@NODE1@']
+def both(action):
+ def do(peer):
+    cmd=['/usr/bin/python3','-BI',str(X/'switch.py'),action]
+    if peer!=host:cmd=['ssh','-T','-o','StrictHostKeyChecking=yes','-o','BatchMode=yes','-o','ConnectTimeout=7','-o','ServerAliveInterval=6','-o','ServerAliveCountMax=3','@SSH_USER@@'+peer,shlex.join(cmd)]
+    result=json.loads(run(*cmd,timeout=105));assert result['host']==peer;return result
+ with concurrent.futures.ThreadPoolExecutor(2) as pool:return list(pool.map(do,peers))
+def protection(require_candidate=False):
+ assert not fault.exists(), 'safety interlock tripped'
+ s=j(beat);assert abs(time.time()-s['t'])<5 and s['boot']==stack.boot_id() and set(s['latest'])==set(peers)
+ for x in s['latest'].values():
+    assert abs(time.time()-x['t'])<8 and x['avail']>=4*G and not x['reason'],x
+    if require_candidate:assert x['candidate']
+ return s
+def check(new):
+ nodes=stack.all_nodes('status');assert stack.ready(nodes,name) and stack.current(nodes)==name
+ h=stack.request('/health');assert h['context_length']==1046510 and h['status']=='ok' and not h['warming'] and h['max_batch_size']==1 and j(C/'selected.json')['stack']==name
+ for key,node in nodes.items():
+    z=node['engines'][0];assert P(z['exe']).is_relative_to(P1 if new else P0),z['exe'];assert '--context 1046528' in z['argv']
+    if key==host:assert ('--no-drafts' in z['argv'])!=new and '--prompt-cache-gib 1' in z['argv']
+    else:assert '--drafts '+str(int(new))+' ' in z['argv']+' ' and '--modalities text_image'in z['argv']
+    assert not int(node['units'][name]['NRestarts'])
+ return {'pids':{k:v['engines'][0]['pid']for k,v in nodes.items()},'health':h}
+def run_tests(which):
+    print('checking inference',which,flush=True)
+    cmd=[sys.executable,'-BIu',str(X/'exercise.py'),which]
+    p=sp.Popen(cmd)
+    try:
+        p.wait(timeout=260)
+        assert p.returncode==0 and (X/(which+'-tests.json')).exists(), 'generation test failed'
+    finally:
+        if p.poll() is None:p.terminate();p.wait(timeout=6)
+def standby():
+    for _ in range(20):
+        if run('systemctl','--user','is-active','ds435-protect.service')=='active' and beat.exists():
+            if time.time()-j(beat)['t']<4:return protection()
+        time.sleep(1)
+    raise RuntimeError('both monitors required')
+def validate():
+    assert not armed.exists()and not fault.exists()and not accepted.exists()and not rolled.exists()
+    assert run('systemctl','--user','is-active','llm-stack-watch.timer')=='active'
+    assert j(X/'baseline-tests.json')['health_after']['status']=='ok'
+    chk=check(False);s=standby();assert not any(o['candidate'] for o in s['latest'].values());assert all(a['stage']for a in both('precheck'))
+    assert all(z['preflight']=='pass' for z in stack.all_nodes('preflight',name).values())
+    for _ in range(3):
+        if stack.activity(name)!=(0,0):raise RuntimeError('active request; no changes')
+        time.sleep(1)
+    protection();print('both staged, controller ready, no traffic',chk['pids'],flush=True)
+def restore():
+    signal.signal(signal.SIGUSR1,signal.SIG_IGN)
+    if not armed.exists():print('no armed transition',flush=True);return
+    print('rolling back only the managed ranks',flush=True)
+    serve=j(C/'selected.json')['stack']==name or not accepted.exists()
+    stack.stop_all();stack.assert_stopped(stack.all_nodes('status'));ctl.select('off')
+    info=both('old');assert all(o['state']=='old' for o in info)
+    if serve:
+        ctl.switch(name);proof=check(False)
+        if not (X/'restored-tests.json').exists():run_tests('restored')
+    else:proof={'stopped':True}
+    if not rolled.exists():record(rolled,dict(result=proof,verified=info,when=time.time()))
+    armed.unlink();print('ROLLBACK VERIFIED',proof,flush=True)
+def abort(sig,frame):raise RuntimeError('guard interrupted transaction')
+def trial():
+    validate();signal.signal(signal.SIGUSR1,abort)
+    # Controller checks the queue again before touching either rank. Hold its nonblocking switch lock for the entire test.
+    if stack.activity(name)!=(0,0):raise RuntimeError('busy; no changes')
+    record(armed,dict(until=time.time()+830,boot=stack.boot_id(),started=time.time()))
+    try:
+        print('draining through pair controller',flush=True);ctl.switch('off');stack.assert_stopped(stack.all_nodes('status'))
+        print('old pair stopped',flush=True);protection();result=both('new');assert all(d['state']=='new' for d in result);protection()
+        print('verified DSpark profile on both; starting',flush=True);t=time.monotonic();ctl.switch(name)
+        print('controller ready after',round(time.monotonic()-t,2),flush=True);health=check(True);protection(True)
+        run_tests('candidate');assert check(True)['pids']==health['pids'];proof=both('check-new')
+        for _ in range(20):protection(True);time.sleep(1)
+        run_tests('retained');assert check(True)['pids']==health['pids'];s=protection(True)
+        assert run('systemctl','--user','is-active','llm-stack-watch.timer')=='active'
+        record(accepted,dict(when=time.time(),result=health,protected=s,verification=proof));print('ACCEPTED',s['low'],flush=True)
+    except BaseException as e:
+        signal.signal(signal.SIGUSR1,signal.SIG_IGN);traceback.print_exc()
+        if not fault.exists():record(fault,dict(reason=str(e),when=time.time()))
+        # A last-second client may have made the controller refuse an idle stop. Never interrupt a healthy original pair in this case.
+        if D.resolve()==P0 and sha(cf)==oldc and j(C/'selected.json')['stack']==name and stack.ready(stack.all_nodes('status'),name):
+            armed.unlink();print('original pair remained healthy',flush=True)
+        else:restore()
+        raise
+mode=sys.argv[1]
+with (S/'switch.lock').open('a')as f:
+    fcntl.flock(f,fcntl.LOCK_EX|(0 if mode=='recover'else fcntl.LOCK_NB))
+    if mode=='recover':
+        if armed.exists() and (not accepted.exists()or fault.exists()):restore()
+        else:print('no failed transition')
+    elif mode=='test':validate()
+    elif mode=='try':trial()
+    else:raise RuntimeError('mode')

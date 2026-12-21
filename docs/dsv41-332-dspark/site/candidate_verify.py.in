@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Verify the site's staged Strixfold deployment; never call skipped checks passes.
+
+--enroll performs full SHA256 reads of all consumed weights and runtime files,
+and binds a local stat receipt to the shared input manifest. --quick rehashes
+small control files and binaries, and requires unchanged size/inode/mtime for
+large already-verified weight files. No raw EXL3 source copy is needed at run time.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+
+H = Path.home()
+CONF = H/'.config/llm-stack'
+BUNDLE = H/'models/tf-port/inputs-tp2-332-1214'
+DEPLOY = (H/'tfp/deploy/current').resolve()
+ENGRAM = H/'models/tf-port/ds1214-8108c1f4'
+REPORT = BUNDLE/'site-verification.json'
+SEAL = CONF/'strixfold-verification.sha256'
+RANK = {'@NODE0@':0,'@NODE1@':1}[socket.gethostname()]
+
+
+def sha(p):
+    with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+
+
+def stat(p):
+    s=p.stat()
+    return {'bytes':s.st_size,'inode':s.st_ino,'mtime_ns':s.st_mtime_ns}
+
+
+def atomic(path, text):
+    temp=path.with_name(path.name+'.tmp')
+    temp.write_text(text)
+    os.replace(temp,path)
+
+
+def main():
+    if not __debug__: raise RuntimeError('no optimized Python for verification')
+    assert sha(DEPLOY/'DEPLOY.json')=='59a1dcf0a07b568f4418cc4447d112c7a994b05c6d4b795a7b43244379a25933'
+    assert sha(H/'.local/lib/llm-stack/launch-strixfold')=='@LAUNCH_SHA256@'
+    ap=argparse.ArgumentParser(description=__doc__)
+    g=ap.add_mutually_exclusive_group(required=True)
+    g.add_argument('--enroll',action='store_true')
+    g.add_argument('--quick',action='store_true')
+    a=ap.parse_args()
+    text=(CONF/'strixfold.conf').read_text()
+    hashes=re.findall(r'^BUNDLE_SHA256=([0-9a-f]{64})\s*$',text,re.M)
+    assert len(hashes)==1,'configuration must pin exactly one bundle hash'
+    msha=sha(BUNDLE/'inputs_manifest.json')
+    assert msha==hashes[0]=='e0ecf322beb2f1651e6e36658d298a54db8c450693b064c6df96e39523fb707b','input manifest differs from configuration'
+    assert sha(CONF/'strixfold.conf')=='@PROFILE_SHA256@', 'unexpected site profile'
+    assert DEPLOY==H/'tfp/deploy/bbc7e0b3fffb-ds435', 'unexpected engine'
+    if a.quick:
+        assert sha(REPORT)==SEAL.read_text().strip(),'verification receipt seal differs'
+        report=json.loads(REPORT.read_text())
+        assert report['status']=='pass' and report['host']==socket.gethostname() and report['rank']==RANK
+        assert report['bundle_sha256']==msha
+        assert report['deploy_dir']==str(DEPLOY)
+        for r in report['files']:
+            p=Path(r['path'])
+            assert stat(p)==r['stat'],f'previously verified file changed: {p}'
+            if r['always_hash']:
+                assert sha(p)==r['sha256'],f'control/runtime hash mismatch: {p}'
+        print(json.dumps({'verification':'quick-pass','host':socket.gethostname(),'files':len(report['files']),'bundle_sha256':msha}))
+        return
+    man=json.loads((BUNDLE/'inputs_manifest.json').read_text())
+    assert man['scope']=='site-tp2-332' and man['status']=='pass'
+    assert man['input_snapshot_content_authenticated'] is True
+    assert man['drafts'] and all(x['build']['report']['dspark'] for x in man['rank_caches'])
+    assert {r['rank'] for r in man['rank_caches']}=={0,1}
+    for cache in man['rank_caches']:
+        r=cache['byte_check']['report']
+        assert r['ok'] and r['entries']==r['planned']==r['compared'] and r['compared_bytes']>0
+        assert all(r[k]==0 for k in ('mismatches','layout_mismatches','byte_mismatches'))
+    expectations=[]
+    for r in man['files']:
+        if r['path'].startswith(f'rank{1-RANK}/') or (RANK and r['path'].startswith('tower/')): continue
+        expectations.append((BUNDLE/r['path'],r['sha256'],r['bytes'],not r['path'].endswith('.bin')))
+    expectations.append((BUNDLE/'inputs_manifest.json',msha,(BUNDLE/'inputs_manifest.json').stat().st_size,True))
+    c=man['rank_caches'][RANK]
+    assert c['rank']==RANK
+    expectations.append((BUNDLE/f'rank{RANK}/rank-cache'/c['build']['report']['file'],c['sha256'],c['bytes'],False))
+    assert sha(DEPLOY/'DEPLOY.json')=='59a1dcf0a07b568f4418cc4447d112c7a994b05c6d4b795a7b43244379a25933'
+    dep=json.loads((DEPLOY/'DEPLOY.json').read_text())
+    assert dep['commit']=='bbc7e0b3fffbb2d6ce0f33409f2105aa4af7050c'
+    for name,digest in dep['files'].items():
+        p=DEPLOY/name
+        expectations.append((p,digest,p.stat().st_size,True))
+    expectations.append((DEPLOY/'DEPLOY.json',sha(DEPLOY/'DEPLOY.json'),(DEPLOY/'DEPLOY.json').stat().st_size,True))
+    runtime_root=Path(dep['runtime_root'])
+    assert runtime_root==H/'tfp/toolchains/rocm10-env/lib/python3.13/site-packages/_rocm_sdk_devel'
+    for name,r in dep['runtime_files'].items():
+        expectations.append((runtime_root/name,r['sha256'],r['bytes'],'.so' in Path(name).name))
+    engrams=man['engram_files']
+    assert {r['path'] for r in engrams}=={'model-00047-of-00048.safetensors','model-00048-of-00048.safetensors'}
+    assert len(engrams)==2
+    for r in engrams: expectations.append((ENGRAM/r['path'],r['sha256'],r['bytes'],False))
+    records=[]
+    for p,digest,size,always in expectations:
+        before=stat(p)
+        assert before['bytes']==size,f'wrong size: {p}'
+        got=sha(p)
+        assert got==digest,f'SHA256 mismatch: {p}'
+        assert stat(p)==before,f'file changed while hashing: {p}'
+        records.append({'path':str(p),'sha256':got,'stat':before,'always_hash':always})
+    report={'status':'pass','scope':'site-staged-consumer-verification','host':socket.gethostname(),'rank':RANK,'bundle_sha256':msha,'deploy_dir':str(DEPLOY),'files':records,'verified_at':time.time(),'raw_checkpoint':'authenticated and full-byte-compared during conversion; not re-read here'}
+    atomic(REPORT,json.dumps(report,indent=2))
+    atomic(SEAL,sha(REPORT)+'\n')
+    print(json.dumps({'verification':'full-pass','host':socket.gethostname(),'files':len(records),'bytes':sum(r['stat']['bytes'] for r in records),'bundle_sha256':msha}))
+
+if __name__=='__main__':
+    try: main()
+    except Exception as e:
+        print('Strixfold verification FAILED: '+str(e),file=sys.stderr)
+        sys.exit(1)

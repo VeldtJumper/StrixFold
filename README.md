@@ -1,4 +1,11 @@
-# StrixFold
+# StrixFold · Flash 1214, 3.32 bpw, paged DSpark
+
+**Deployment snapshot, not an upstream release.** The [restore guide](docs/dsv41-332-dspark/README.md)
+identifies the matching source, HIP kit, rank files and operating limits. The two engine patches
+are already applied here. The site-only launcher policy is kept as a separate overlay.
+The stock instructions below refer to different weights and settings.
+
+## Original StrixFold README
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)

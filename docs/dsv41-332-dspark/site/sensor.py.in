@@ -1,0 +1,38 @@
+from pathlib import Path as P
+import os,sys,json,hashlib,socket,re,subprocess as sp,shutil,time,struct,stat
+from datetime import datetime,timezone
+X=P(__file__).resolve().parent
+H=P.home();host=socket.gethostname();r=['@NODE0@','@NODE1@'].index(host);C=H/'.config/llm-stack';L=H/'.local/lib/llm-stack';F=C/'models/flash332';T=H/'tfp';S=H/'.local/state/llm-stack';D=T/'deploy/current';M=H/'models/tf-port';B=M/'inputs-tp2-332-1214';N=M/'inputs-tp2-332-1214-ds435';P0=T/'deploy/bbc7e0b3fffb-flash332';P1=T/'deploy/bbc7e0b3fffb-ds435';K=H/'.config/systemd/user';G=1<<30
+if not __debug__ or not X.is_relative_to(T/'scratch') or not X.name=='@RUN_BASENAME@':raise RuntimeError('untrusted staging location or assertions disabled')
+def sha(p):
+ with p.open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def sigh(data):return hashlib.sha256(data).hexdigest()
+def j(p):return json.loads(p.read_bytes())
+def write(p,raw,mode=0o600):
+ with p.open('xb') as f:os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+def record(p,d):write(p,(json.dumps(d,sort_keys=True,indent=2)+'\n').encode())
+def statof(f):
+ t=f.stat();return (t.st_ino,t.st_size,t.st_mtime_ns,t.st_ctime_ns)
+def checkmem():
+ a=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1]);assert a>5*2**20,('low available during prep',a)
+def run(*args,timeout=60):return sp.check_output(list(map(str,args)),text=True,timeout=timeout).strip()
+oldm='11c08703152c64a0e5a645c160ecd35bae2ba6042b6449a2988d6773c53e5820';oldc='@OLD_CONFIG_SHA256@';oldd='33d6361f83f0519829e49b78815cdb3676c51f34e586670667bd29dac6a0667b'
+os.umask(0o077)
+
+import collections
+sys.path.insert(0,str(X))
+from policy import danger
+pg=os.sysconf('SC_PAGE_SIZE');ps=collections.deque(maxlen=6);ticks=0;zero=None;slow=0;started=str(int(time.time()));special=0
+while True:
+    now=time.time();av=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1])*1024
+    vm={k:int(v)for k,v in (l.split()for l in P('/proc/vmstat').read_text().splitlines())if k in ('pswpout','oom_kill')}
+    if zero is None:zero=vm;last=vm
+    pressure=float(re.search(r'full avg10=([0-9.]+)',P('/proc/pressure/memory').read_text())[1]);slow=slow+1 if pressure>=5 else 0
+    ps.append((vm['pswpout']-last['pswpout'])*pg);last=vm
+    if ticks%16==0:
+        events=sp.run(['journalctl','-b','-k','--no-pager','-o','cat','--quiet','--since','@'+started,'--grep','(?i)oom-kill:|out of memory: killed|amdgpu.*(?:GPU reset|page fault|ring .*timeout|GPU fault)|nvme.*(?:timed out|timeout|reset controller|aborting|I/O error)','-n','1'],text=True,capture_output=True,timeout=3)
+        if events.returncode==0 and events.stdout.strip() and 'No entries' not in events.stdout:special=1
+        started=str(int(now)-1)
+    reason=danger(av,vm['oom_kill']-zero['oom_kill'],special,list(ps),slow)
+    signal=dict(host=host,t=now,avail=av,swap=(vm['pswpout']-zero['pswpout'])*pg,oom=vm['oom_kill'],full=pressure,gtt=int(P('/sys/class/drm/card1/device/mem_info_gtt_used').read_text()),candidate=D.resolve()==P1,reason=reason)
+    print(json.dumps(signal,separators=(',',':')),flush=True);ticks+=1;time.sleep(0.5)

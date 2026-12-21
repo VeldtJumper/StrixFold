@@ -1012,6 +1012,11 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cblk = false;
     rd.kk = 0;
     try setGlue(e, rd, rows);
+    if (w.embed_rows) |er| {
+        if (graphs != null) return error.BadEmbedProfile;
+        const data = try er.gather(rows.ids);
+        try prompt.upload(e, w.embed, data.ptr, data.len);
+    }
     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
     // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
@@ -1061,7 +1066,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     const d = c.hidden;
     if (li == 0) {
         try rd.mark(e, .start);
-        try tri_basic.embedInit(t, w.embed, rd.ids, cy.h, cy.pre, R, d, c.hc);
+        const local_ids = if (w.embed_rows) |er| er.device_ids else rd.ids;
+        try tri_basic.embedInit(t, w.embed, local_ids, cy.h, cy.pre, R, d, c.hc);
         try rd.mark(e, .embed);
     }
     var sh = cy.sh;

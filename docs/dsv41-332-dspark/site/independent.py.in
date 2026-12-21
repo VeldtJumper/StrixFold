@@ -1,0 +1,39 @@
+import numpy as np, hashlib,json,os,struct,re,time,sys
+from pathlib import Path as P
+base=P(__file__).resolve().parent
+src=P('@ARCHIVE_ROOT@')
+if not __debug__:raise RuntimeError('enable assertions')
+meta=json.loads((base/'tails.json').read_bytes());sources=meta['sources'];pins={s.split()[1]:s.split()[0]for s in (src/'SHA256SUMS').read_text().splitlines()}
+checked=[0,0];shots=[0,0];expected=[];mapped={};khead={}
+for n,sha in sources.items():
+    assert n in pins and pins[n]==sha and not n.startswith('/') and '..'not in n
+    path=src/n
+    with path.open('rb')as f:
+        size=struct.unpack('<Q',f.read(8))[0];assert size<32<<20;header=json.loads(f.read(size))
+    for k,t in header.items():
+        if k.startswith('mtp.'):
+            assert k not in khead;khead[k]=(n,t,size+8)
+    mapped[n]=np.memmap(path,dtype='uint8',mode='r')
+for r,plan in enumerate(meta['plans']):
+    with (base/f'index{r}.bin').open('rb')as f:
+        assert hashlib.file_digest(f,'sha256').hexdigest()==plan['index'];f.seek(0);entries=json.load(f)
+    assert len(entries)==plan['old_count']+plan['count'] and len(entries)==143758
+    data=np.memmap(base/f'rows{r}.bin',dtype='uint8',mode='r');cursor=0
+    for key,typ,shape,start,size in entries[plan['old_count']:]:
+        assert start==plan['prefix']+cursor and key.startswith('mtp.')
+        parts=key.split('|');name=parts[0]
+        if len(parts)==4:name+='.'+('trellis' if parts[-1]=='tr'else parts[-1])
+        n,desc,origin=khead[name];lo,hi=desc['data_offsets'];raw=mapped[n][origin+lo:origin+hi]
+        srcdata=raw.view({'I16':'<i2','F16':'<f2','BF16':'<u2','F32':'<f4'}[desc['dtype']]).reshape(desc['shape'])
+        if len(parts)==4:
+            for nfield,axis in [(1,1),(2,0)]:
+                if parts[nfield]=='None' or (parts[3]=='suh' and axis==1) or (parts[3]=='svh' and axis==0):continue
+                x,y=map(int,re.findall('[0-9]+',parts[nfield]));c=16 if parts[3]=='tr'else 1
+                if c==16 and axis==1:srcdata=srcdata[:,x//c:y//c,:]
+                else:srcdata=srcdata[x//c:y//c]
+        if typ=='float32'and srcdata.dtype==np.dtype('<f2'):srcdata=srcdata.astype('<f4')
+        assert list(srcdata.shape)==shape and srcdata.nbytes==size,key
+        assert np.array_equal(np.ascontiguousarray(srcdata).view('u1').ravel(),data[cursor:cursor+size]),key
+        cursor+=size;checked[r]+=1;shots[r]+=size
+    assert cursor==data.size==plan['bytes']and checked[r]==plan['count'];print('comparison passed',r,checked[r],shots[r],flush=True)
+with (base/'independent.json').open('x')as f:json.dump({'compared':checked,'bytes':shots,'manifest':hashlib.sha256((base/'tails.json').read_bytes()).hexdigest()},f)

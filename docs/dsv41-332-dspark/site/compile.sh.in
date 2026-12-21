@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/work"
+sdk=@SDK_ROOT@
+export ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache" ZIG_GLOBAL_CACHE_DIR="${PWD%/*}/.zig-global" PATH="$sdk/bin:$sdk/lib/llvm/bin:$PATH" ROCM_PATH="$sdk" LD_LIBRARY_PATH="$sdk/lib"
+export TMPDIR="${PWD%/*}/jobtmp"
+mkdir -p "$TMPDIR"
+unset HIPCC_COMPILE_FLAGS_APPEND HIPCC_LINK_FLAGS_APPEND
+z=${PWD%/*}/zig-x86_64-linux-0.17.0/zig
+[[ $("$z" version) == 0.17.0 ]]
+phase=$1; shift
+exec taskset -c 8-15,24-31 ionice -c3 "$z" build -j2 "$@" -Dhipcc="$sdk/bin/hipcc" -Drocm="$sdk" --summary all > "../$phase.log" 2>&1
